@@ -43,7 +43,9 @@ pub fn install_integration(project: &Path) {
     }
 
     let icon_path = icon_dir.join(format!("{APP_ID}.png"));
-    let _ = fs::write(&icon_path, ICON_256);
+    if fs::read(&icon_path).ok().as_deref() != Some(ICON_256) {
+        let _ = fs::write(&icon_path, ICON_256);
+    }
 
     let exe = std::env::current_exe()
         .ok()
@@ -72,14 +74,11 @@ pub fn install_integration(project: &Path) {
     let desktop_path = apps_dir.join(format!("{APP_ID}.desktop"));
     if fs::read_to_string(&desktop_path).ok().as_deref() != Some(desktop.as_str()) {
         let _ = fs::write(&desktop_path, desktop);
+        // Refresh the applications database when the helper is available.
+        let mut command = std::process::Command::new("update-desktop-database");
+        command.arg(&apps_dir);
+        util::spawn_detached(command);
     }
-
-    // Refresh the applications database when the helper is available.
-    let _ = std::process::Command::new("update-desktop-database")
-        .arg(&apps_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 fn quote_exec(path: &Path) -> String {

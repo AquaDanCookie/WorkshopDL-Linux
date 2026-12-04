@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Button, Color32, ComboBox, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Label, Layout, Margin, ProgressBar, RichText, ScrollArea, Stroke, TextEdit,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 use image::AnimationDecoder;
 use serde_json::Value;
@@ -26,21 +26,26 @@ use crate::util;
 use crate::workshop_api;
 
 const BG: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
-const HEADER_BG: Color32 = Color32::from_rgb(0x17, 0x1a, 0x21);
+const HEADER_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x1f);
+const TOOLBAR_BG: Color32 = Color32::from_rgb(0x17, 0x21, 0x2e);
 const CARD_BG: Color32 = Color32::from_rgb(0x16, 0x20, 0x2d);
 const CARD_ALT: Color32 = Color32::from_rgb(0x1f, 0x2d, 0x3d);
-const INPUT_BG: Color32 = Color32::from_rgb(0x0e, 0x16, 0x20);
-const BORDER: Color32 = Color32::from_rgb(0x2a, 0x47, 0x5e);
-const TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-const MUTED: Color32 = Color32::from_rgb(0xa9, 0xb8, 0xc6);
-const DIM: Color32 = Color32::from_rgb(0x74, 0x82, 0x91);
+const INPUT_BG: Color32 = Color32::from_rgb(0x0f, 0x17, 0x22);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x36, 0x4a);
+const BORDER: Color32 = Color32::from_rgb(0x2e, 0x4a, 0x64);
+const BTN_BG: Color32 = Color32::from_rgb(0x23, 0x35, 0x48);
+const BTN_HOVER: Color32 = Color32::from_rgb(0x2c, 0x43, 0x5b);
+const BTN_ACTIVE: Color32 = Color32::from_rgb(0x34, 0x52, 0x70);
+const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf6, 0xfa);
+const MUTED: Color32 = Color32::from_rgb(0xa4, 0xb5, 0xc6);
+const DIM: Color32 = Color32::from_rgb(0x6f, 0x80, 0x92);
 const ACCENT: Color32 = Color32::from_rgb(0xa4, 0xd0, 0x07);
 const ACCENT_DARK: Color32 = Color32::from_rgb(0x12, 0x1b, 0x04);
 const GREEN: Color32 = Color32::from_rgb(0xa4, 0xd0, 0x07);
 const RED: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x52);
 const BLUE: Color32 = Color32::from_rgb(0x66, 0xc0, 0xf4);
 const YELLOW: Color32 = Color32::from_rgb(0xd9, 0xb4, 0x5a);
-const LOG_TEXT: Color32 = Color32::from_rgb(0xa9, 0xb8, 0xc6);
+const LOG_TEXT: Color32 = Color32::from_rgb(0xa4, 0xb5, 0xc6);
 const PREVIEW_MAX: u32 = 320;
 const MAX_LOG_LINES: usize = 4000;
 
@@ -65,6 +70,7 @@ enum ResolvePurpose {
 enum ResolveJob {
     Item {
         purpose: ResolvePurpose,
+        token: u64,
         fileid: u64,
         appid: Option<u64>,
     },
@@ -81,6 +87,7 @@ struct PreviewJob {
 
 struct Resolved {
     purpose: ResolvePurpose,
+    token: u64,
     fileid: u64,
     appid: Option<u64>,
     title: Option<String>,
@@ -117,7 +124,7 @@ enum AppEvent {
     Titles(Vec<ItemMeta>),
     Preview {
         fileid: u64,
-        bytes: Vec<u8>,
+        decoded: DecodedPreview,
     },
     PreviewFailed {
         fileid: u64,
@@ -321,6 +328,7 @@ pub struct WorkshopApp {
     single_item: Option<QueueItem>,
     single_run: ActiveRun,
     single_resolving: bool,
+    single_resolve_token: u64,
     single_progress: Option<f32>,
     single_message: String,
     single_status: String,
@@ -334,6 +342,7 @@ pub struct WorkshopApp {
     game_picker_open: bool,
     game_search: String,
     item_input: String,
+    batch_input: String,
     game_input: String,
     focus_item: bool,
     previews: HashMap<u64, Arc<PreviewData>>,
@@ -409,8 +418,9 @@ impl WorkshopApp {
                 stop: Arc::new(AtomicBool::new(false)),
             },
             single_resolving: false,
+            single_resolve_token: 0,
             single_progress: None,
-            single_message: "Paste a workshop link or file ID to begin.".to_string(),
+            single_message: String::new(),
             single_status: "idle".to_string(),
             queue_run: ActiveRun {
                 running: false,
@@ -425,6 +435,7 @@ impl WorkshopApp {
             game_picker_open: false,
             game_search: String::new(),
             item_input: String::new(),
+            batch_input: String::new(),
             game_input: String::new(),
             focus_item: false,
             previews: HashMap::new(),
@@ -515,6 +526,51 @@ impl WorkshopApp {
         }
     }
 
+    fn any_modal_open(&self) -> bool {
+        self.settings_open
+            || self.game_picker_open
+            || self.login_dialog.is_some()
+            || self.guard_dialog.is_some()
+    }
+
+    fn has_visible_gif(&self) -> bool {
+        match self.tab {
+            Tab::Single => self
+                .single_item
+                .as_ref()
+                .and_then(|item| self.previews.get(&item.fileid))
+                .is_some_and(|preview| matches!(preview.as_ref(), PreviewData::Gif { .. })),
+            Tab::Batch => self.items.iter().any(|item| {
+                self.previews
+                    .get(&item.fileid)
+                    .is_some_and(|preview| matches!(preview.as_ref(), PreviewData::Gif { .. }))
+            }),
+        }
+    }
+
+    fn prune_previews(&mut self) {
+        let mut live: HashSet<u64> = self.items.iter().map(|item| item.fileid).collect();
+        if let Some(item) = &self.single_item {
+            live.insert(item.fileid);
+        }
+        self.previews.retain(|fileid, _| live.contains(fileid));
+    }
+
+    fn copy_log_to_clipboard(&mut self) {
+        if self.log.is_empty() {
+            self.flash("Activity log is empty.");
+            return;
+        }
+        let text = self.log.join("\n");
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            if clipboard.set_text(text).is_ok() {
+                self.flash("Activity log copied to clipboard.");
+                return;
+            }
+        }
+        self.flash("Could not access the clipboard.");
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -527,7 +583,7 @@ impl WorkshopApp {
                 } => self.apply_status(id, status, detail, progress),
                 AppEvent::Resolved(resolved) => self.handle_resolved(resolved),
                 AppEvent::Titles(metas) => self.handle_titles(metas),
-                AppEvent::Preview { fileid, bytes } => self.handle_preview(ctx, fileid, bytes),
+                AppEvent::Preview { fileid, decoded } => self.handle_preview(ctx, fileid, decoded),
                 AppEvent::PreviewFailed { fileid } => {
                     self.preview_requested.remove(&fileid);
                     self.previews.insert(fileid, Arc::new(PreviewData::None));
@@ -561,7 +617,7 @@ impl WorkshopApp {
                         self.settings.username = result.username.clone();
                         self.settings_dirty = true;
                         self.push_log(&format!(
-                            "[auth] logged in as {} (token cached by steamcmd)",
+                            "[auth] logged in as {} (token cached by SteamCMD)",
                             result.username
                         ));
                         self.flash(format!("Signed in as {}.", result.username));
@@ -596,7 +652,7 @@ impl WorkshopApp {
             self.single_message = if detail.trim().is_empty() {
                 nice(&status)
             } else {
-                format!("{} — {}", nice(&status), detail)
+                format!("{}: {}", nice(&status), detail)
             };
         }
     }
@@ -605,6 +661,9 @@ impl WorkshopApp {
         let selected = self.selected_appid();
         match resolved.purpose {
             ResolvePurpose::Single => {
+                if !self.single_resolving || resolved.token != self.single_resolve_token {
+                    return;
+                }
                 self.single_resolving = false;
                 if resolved.is_collection {
                     let appid = resolved.appid.or(selected);
@@ -626,7 +685,7 @@ impl WorkshopApp {
                 }
                 if let Some(message) = &resolved.detail_error {
                     self.push_log(&format!(
-                        "[item] {}: {message} — attempting the download anyway",
+                        "[item] {}: {message}; attempting download anyway",
                         resolved.fileid
                     ));
                 }
@@ -635,15 +694,15 @@ impl WorkshopApp {
                     self.single_status = "failed".to_string();
                     self.single_progress = Some(0.0);
                     self.single_message = format!(
-                        "Could not detect the app id for item {}. Pick the game above or paste a full workshop URL.",
+                        "Could not detect the App ID for item {}. Pick the game above or paste a full Workshop URL.",
                         resolved.fileid
                     );
                     self.flash(format!(
-                        "Could not detect the app id for item {}.",
+                        "Could not detect the App ID for item {}.",
                         resolved.fileid
                     ));
                     self.push_log(&format!(
-                        "[item] app id detection failed for {}",
+                        "[item] App ID detection failed for {}",
                         resolved.fileid
                     ));
                     return;
@@ -660,11 +719,14 @@ impl WorkshopApp {
                     resolved.description,
                     resolved.preview_url,
                 );
-                self.request_preview(item.fileid, &item.preview_url);
+                let fileid = item.fileid;
+                let preview_url = item.preview_url.clone();
                 self.single_item = Some(item);
+                self.prune_previews();
+                self.request_preview(fileid, &preview_url);
                 self.single_status = "queued".to_string();
                 self.single_progress = None;
-                self.single_message = "Item resolved. Starting the download ...".to_string();
+                self.single_message = "Item resolved. Starting download...".to_string();
                 self.start_single_download();
             }
             ResolvePurpose::Queue => {
@@ -683,11 +745,11 @@ impl WorkshopApp {
                 }
                 let Some(appid) = resolved.appid.or(selected) else {
                     self.push_log(&format!(
-                        "[queue] item {}: could not detect the app id",
+                        "[queue] item {}: could not detect the App ID",
                         resolved.fileid
                     ));
                     self.flash(format!(
-                        "Could not detect the app id for item {}.",
+                        "Could not detect the App ID for item {}.",
                         resolved.fileid
                     ));
                     return;
@@ -762,12 +824,16 @@ impl WorkshopApp {
         }
     }
 
-    fn handle_preview(&mut self, ctx: &egui::Context, fileid: u64, bytes: Vec<u8>) {
+    fn handle_preview(&mut self, ctx: &egui::Context, fileid: u64, decoded: DecodedPreview) {
         self.preview_requested.remove(&fileid);
-        let Some(decoded) = decode_preview(&bytes) else {
-            self.previews.insert(fileid, Arc::new(PreviewData::None));
+        let still_needed = self.items.iter().any(|item| item.fileid == fileid)
+            || self
+                .single_item
+                .as_ref()
+                .is_some_and(|item| item.fileid == fileid);
+        if !still_needed {
             return;
-        };
+        }
         let data = match decoded {
             DecodedPreview::Image(image) => PreviewData::Image(ctx.load_texture(
                 format!("preview-{fileid}"),
@@ -816,9 +882,10 @@ impl WorkshopApp {
         }
     }
 
-    fn queue_resolve(&self, purpose: ResolvePurpose, fileid: u64, appid: Option<u64>) {
+    fn queue_resolve(&self, purpose: ResolvePurpose, token: u64, fileid: u64, appid: Option<u64>) {
         let _ = self.resolve_tx.send(ResolveJob::Item {
             purpose,
+            token,
             fileid,
             appid,
         });
@@ -862,19 +929,20 @@ impl WorkshopApp {
         title: String,
         description: String,
         preview_url: String,
-    ) {
+    ) -> bool {
         if self
             .items
             .iter()
             .any(|item| item.fileid == fileid && item.appid == appid)
         {
             self.push_log(&format!("[queue] already queued {appid}:{fileid}"));
-            return;
+            return false;
         }
         let item = self.make_item(appid, fileid, title, description, preview_url);
         self.request_preview(item.fileid, &item.preview_url);
-        self.push_log(&format!("[queue] added {fileid} (app {appid})"));
+        self.push_log(&format!("[queue] added {fileid} (App {appid})"));
         self.items.push(item);
+        true
     }
 
     fn expand_collection(&mut self, appid: Option<u64>, children: Vec<u64>) {
@@ -888,22 +956,29 @@ impl WorkshopApp {
             children.len()
         ));
         if let Some(appid) = appid {
+            let mut added = 0usize;
             for &child in &children {
-                self.enqueue(
+                if self.enqueue(
                     appid,
                     child,
                     format!("Item {child}"),
                     String::new(),
                     String::new(),
-                );
+                ) {
+                    added += 1;
+                }
             }
             self.request_titles(Some(appid), children);
-            self.flash(format!("{} collection item(s) added.", self.items.len()));
+            if added == 0 {
+                self.flash("All items in that collection are already queued.");
+            } else {
+                self.flash(format!("Added {added} collection item(s) to Batch."));
+            }
         } else {
             for child in children {
-                self.queue_resolve(ResolvePurpose::Queue, child, None);
+                self.queue_resolve(ResolvePurpose::Queue, 0, child, None);
             }
-            self.flash("Looking up collection items ...");
+            self.flash("Looking up collection items...");
         }
         self.tab = Tab::Batch;
     }
@@ -932,56 +1007,81 @@ impl WorkshopApp {
 
     fn begin_single(&mut self) {
         if self.single_run.running || self.queue_run.running {
-            self.flash("A download is already running; wait or stop it first.");
+            self.flash("A download is already running. Wait or stop it first.");
             return;
         }
         if self.login_running {
-            self.flash("A Steam login is in progress; try again in a moment.");
+            self.flash("A Steam login is in progress. Try again in a moment.");
             return;
         }
         let jobs = self.parse_jobs(&self.item_input);
         if jobs.is_empty() {
-            self.flash("Paste a workshop item URL or file id first.");
+            self.flash("Paste a Workshop item URL or file ID first.");
             return;
         }
         if jobs.len() > 1 {
             let count = jobs.len();
             for (fileid, appid) in jobs {
-                self.queue_resolve(ResolvePurpose::Queue, fileid, appid);
+                self.queue_resolve(ResolvePurpose::Queue, 0, fileid, appid);
             }
             self.item_input.clear();
             self.tab = Tab::Batch;
             self.single_status = "idle".to_string();
             self.single_message = format!("{count} items added to the Batch tab.");
             self.flash(format!("{count} items added to the Batch queue."));
-            self.push_log(&format!("[item] {count} ids found — adding them to Batch"));
+            self.push_log(&format!("[item] {count} IDs found, adding to Batch"));
             return;
         }
 
         let (fileid, appid) = jobs[0];
+        self.single_resolve_token = self.single_resolve_token.wrapping_add(1);
+        let token = self.single_resolve_token;
         self.single_item = None;
+        self.prune_previews();
         self.single_resolving = true;
         self.single_status = "resolving".to_string();
         self.single_progress = None;
-        self.single_message = format!("Resolving item {fileid} ...");
-        self.push_log(&format!("[item] resolving {fileid} ..."));
-        self.queue_resolve(ResolvePurpose::Single, fileid, appid);
+        self.single_message = format!("Resolving item {fileid}...");
+        self.push_log(&format!("[item] resolving {fileid}..."));
+        self.queue_resolve(ResolvePurpose::Single, token, fileid, appid);
     }
 
-    fn add_input_to_queue(&mut self) {
-        let jobs = self.parse_jobs(&self.item_input);
+    fn add_text_to_queue(&mut self, text: &str) -> bool {
+        let jobs = self.parse_jobs(text);
         if jobs.is_empty() {
-            self.flash("Enter workshop URLs or file ids in the Item field first.");
-            return;
+            self.flash("Enter Workshop URLs or file IDs first.");
+            return false;
         }
         let count = jobs.len();
         for (fileid, appid) in jobs {
-            self.queue_resolve(ResolvePurpose::Queue, fileid, appid);
+            self.queue_resolve(ResolvePurpose::Queue, 0, fileid, appid);
         }
-        self.item_input.clear();
         self.tab = Tab::Batch;
-        self.push_log(&format!("[queue] resolving {count} item(s) ..."));
+        self.push_log(&format!("[queue] resolving {count} item(s)..."));
         self.flash(format!("{count} item(s) queued for lookup."));
+        true
+    }
+
+    fn add_single_input_to_queue(&mut self) {
+        let text = self.item_input.clone();
+        if self.add_text_to_queue(&text) {
+            self.item_input.clear();
+        }
+    }
+
+    fn add_batch_input_to_queue(&mut self) {
+        let text = if self.batch_input.trim().is_empty() {
+            self.item_input.clone()
+        } else {
+            self.batch_input.clone()
+        };
+        if self.add_text_to_queue(&text) {
+            if !self.batch_input.trim().is_empty() {
+                self.batch_input.clear();
+            } else {
+                self.item_input.clear();
+            }
+        }
     }
 
     fn start_single_download(&mut self) {
@@ -989,13 +1089,13 @@ impl WorkshopApp {
             return;
         }
         if self.queue_run.running {
-            self.flash("A batch download is running; finish or stop it first.");
+            self.flash("A batch download is running. Finish or stop it first.");
             return;
         }
         let Some(item) = self.single_item.as_ref() else {
             return;
         };
-        let output = PathBuf::from(self.settings.output_dir.trim());
+        let output = util::expand_path(&self.settings.output_dir);
         if output.as_os_str().is_empty() {
             self.flash("Choose an output directory first.");
             return;
@@ -1010,13 +1110,13 @@ impl WorkshopApp {
         let output_text = output.display().to_string();
         self.single_progress = None;
         self.single_status = "downloading".to_string();
-        self.single_message = format!("Starting {title} ...");
+        self.single_message = format!("Starting {title}...");
         self.single_run = ActiveRun {
             running: true,
             stop: Arc::new(AtomicBool::new(false)),
         };
         self.push_log(&format!(
-            "--- single item download (provider: {}) ---",
+            "[item] starting single download (provider: {})",
             provider_label(&self.settings.provider)
         ));
         self.push_log(&format!("[item] output: {output_text}"));
@@ -1032,7 +1132,7 @@ impl WorkshopApp {
             self.flash("Batch queue is empty. Add items first.");
             return;
         }
-        let output = PathBuf::from(self.settings.output_dir.trim());
+        let output = util::expand_path(&self.settings.output_dir);
         if output.as_os_str().is_empty() {
             self.flash("Choose an output directory.");
             return;
@@ -1064,7 +1164,7 @@ impl WorkshopApp {
             stop: Arc::new(AtomicBool::new(false)),
         };
         self.push_log(&format!(
-            "--- batch download: {} item(s) (provider: {}) ---",
+            "[queue] starting batch download: {} item(s) (provider: {})",
             downloads.len(),
             provider_label(&self.settings.provider)
         ));
@@ -1076,6 +1176,7 @@ impl WorkshopApp {
         if !self.single_run.running && !self.single_resolving {
             return;
         }
+        self.single_resolve_token = self.single_resolve_token.wrapping_add(1);
         self.single_run.stop.store(true, Ordering::SeqCst);
         if let Some(item) = &mut self.single_item {
             item.cancel.store(true, Ordering::SeqCst);
@@ -1149,11 +1250,13 @@ impl WorkshopApp {
 
     fn finish_single(&mut self, result: RunResult) {
         self.single_run.running = false;
-        let output = PathBuf::from(self.settings.output_dir.trim());
+        let was_cancelled = self.single_run.stop.load(Ordering::SeqCst)
+            || result.detail.to_lowercase().contains("cancel");
+
         let mut saved_path = None;
         if let Some(item) = &self.single_item {
-            if item.status != "done" {
-                saved_path = item_on_disk(&self.project, &output, item.appid, item.fileid);
+            if item.status != "done" && !was_cancelled {
+                saved_path = staged_item_on_disk(&self.project, item.appid, item.fileid);
                 if let Some(path) = &saved_path {
                     if let Some(item) = self.single_item.as_mut() {
                         item.status = "done".to_string();
@@ -1164,14 +1267,28 @@ impl WorkshopApp {
             }
         }
 
-        let (status, detail) = match self.single_item.as_ref() {
+        let (mut status, mut detail) = match self.single_item.as_ref() {
             Some(item) => (item.status.clone(), item.detail.clone()),
             None => ("failed".to_string(), "No item was loaded".to_string()),
         };
 
         if !result.ok {
+            if detail.trim().is_empty() {
+                detail = result.detail.clone();
+            }
+            if was_cancelled {
+                status = "cancelled".to_string();
+            } else {
+                status = "failed".to_string();
+            }
+            if let Some(item) = self.single_item.as_mut() {
+                item.status = status.clone();
+                item.detail = detail.clone();
+            }
             self.push_log(&format!("[item] download stopped: {}", result.detail));
-            self.flash(format!("Download failed: {}", result.detail));
+            if !was_cancelled {
+                self.flash(format!("Download failed: {}", result.detail));
+            }
         }
         if let Some(path) = saved_path {
             self.push_log(&format!("[done] item found on disk at {}", path.display()));
@@ -1184,11 +1301,11 @@ impl WorkshopApp {
                 self.single_message = if detail.trim().is_empty() {
                     "Done.".to_string()
                 } else {
-                    format!("Done — {detail}")
+                    format!("Done: {detail}")
                 };
                 self.push_log(&format!(
                     "[done] item saved to {}",
-                    self.settings.output_dir
+                    util::expand_path(&self.settings.output_dir).display()
                 ));
                 self.play_finish();
                 self.maybe_open_output();
@@ -1196,7 +1313,11 @@ impl WorkshopApp {
             "cancelled" => {
                 self.single_status = "cancelled".to_string();
                 self.single_progress = Some(0.0);
-                self.single_message = "Cancelled.".to_string();
+                self.single_message = if detail.trim().is_empty() {
+                    "Cancelled.".to_string()
+                } else {
+                    format!("Cancelled: {detail}")
+                };
             }
             _ => {
                 self.single_status = "failed".to_string();
@@ -1204,16 +1325,19 @@ impl WorkshopApp {
                 self.single_message = if detail.trim().is_empty() {
                     "Download failed.".to_string()
                 } else {
-                    format!("Failed — {detail}")
+                    format!("Failed: {detail}")
                 };
-                self.flash("Download failed.");
+                if result.ok {
+                    self.flash("Download failed.");
+                }
             }
         }
     }
 
     fn finish_batch(&mut self, result: RunResult) {
         self.queue_run.running = false;
-        let output = PathBuf::from(self.settings.output_dir.trim());
+        let was_cancelled = self.queue_run.stop.load(Ordering::SeqCst)
+            || result.detail.to_lowercase().contains("cancel");
 
         let mut found = Vec::new();
         for entry in &result.results {
@@ -1227,7 +1351,7 @@ impl WorkshopApp {
                 let item = &self.items[index];
                 (item.appid, item.fileid, item.title.clone())
             };
-            if let Some(path) = item_on_disk(&self.project, &output, appid, fileid) {
+            if let Some(path) = staged_item_on_disk(&self.project, appid, fileid) {
                 self.items[index].status = "done".to_string();
                 self.items[index].detail = format!("Saved at {}", path.display());
                 self.items[index].progress = Some(1.0);
@@ -1239,6 +1363,16 @@ impl WorkshopApp {
         }
         for line in found {
             self.push_log(&line);
+        }
+
+        if !result.ok && result.results.is_empty() {
+            let new_status = if was_cancelled { "cancelled" } else { "failed" };
+            for item in &mut self.items {
+                if item.status == "queued" {
+                    item.status = new_status.to_string();
+                    item.detail = result.detail.clone();
+                }
+            }
         }
 
         let mut done = 0usize;
@@ -1273,9 +1407,9 @@ impl WorkshopApp {
             self.maybe_open_output();
         } else if failed > 0 {
             self.push_log(&format!("[done] all items failed ({failed})"));
-        } else if cancelled > 0 {
+        } else if cancelled > 0 || was_cancelled {
             self.push_log("[done] queue stopped");
-        } else {
+        } else if result.ok {
             self.push_log("[done] queue finished (nothing downloaded)");
         }
     }
@@ -1294,7 +1428,7 @@ impl WorkshopApp {
     }
 
     fn open_output(&mut self) {
-        let path = PathBuf::from(self.settings.output_dir.trim());
+        let path = util::expand_path(&self.settings.output_dir);
         if path.as_os_str().is_empty() {
             self.flash("No output folder is set.");
             return;
@@ -1307,9 +1441,10 @@ impl WorkshopApp {
     }
 
     fn pick_output(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose the download folder");
-        if !self.settings.output_dir.trim().is_empty() {
-            dialog = dialog.set_directory(self.settings.output_dir.trim());
+        let mut dialog = rfd::FileDialog::new().set_title("Choose download folder");
+        let current = util::expand_path(&self.settings.output_dir);
+        if current.is_dir() {
+            dialog = dialog.set_directory(&current);
         }
         if let Some(path) = dialog.pick_folder() {
             self.settings.output_dir = path.to_string_lossy().into_owned();
@@ -1340,13 +1475,13 @@ impl WorkshopApp {
                 continue;
             }
             if let Some((appid, fileid)) = parse_appid_fileid(line) {
-                self.queue_resolve(ResolvePurpose::Queue, fileid, Some(appid));
+                self.queue_resolve(ResolvePurpose::Queue, 0, fileid, Some(appid));
                 count += 1;
                 continue;
             }
             if let Some(fileid) = workshop_api::extract_workshop_id(line) {
                 let appid = appid_from_url(line).or(selected);
-                self.queue_resolve(ResolvePurpose::Queue, fileid, appid);
+                self.queue_resolve(ResolvePurpose::Queue, 0, fileid, appid);
                 count += 1;
                 continue;
             }
@@ -1462,7 +1597,7 @@ impl WorkshopApp {
         }
         self.login_running = true;
         self.login_cancel = Arc::new(AtomicBool::new(false));
-        self.push_log(&format!("[auth] starting login as {username} ..."));
+        self.push_log(&format!("[auth] starting login as {username}..."));
 
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1501,7 +1636,7 @@ impl WorkshopApp {
                         item.status = "cancelled".to_string();
                         item.detail = "Cancelled".to_string();
                     } else if is_active(&item.status) {
-                        item.detail = "Cancelling current download ...".to_string();
+                        item.detail = "Cancelling current download...".to_string();
                     }
                 }
             }
@@ -1511,6 +1646,7 @@ impl WorkshopApp {
                     item.cancel.store(true, Ordering::SeqCst);
                     item.kill.store(true, Ordering::SeqCst);
                     self.push_log(&format!("[queue] removed {}", item.fileid));
+                    self.prune_previews();
                 }
             }
             RowAction::MoveUp(id) => {
@@ -1537,6 +1673,7 @@ impl WorkshopApp {
         let removed = before - self.items.len();
         if removed > 0 {
             self.push_log(&format!("[queue] removed {removed} finished row(s)"));
+            self.prune_previews();
         }
     }
 
@@ -1548,7 +1685,15 @@ impl WorkshopApp {
         for item in &self.items {
             *counts.entry(item.status.as_str()).or_default() += 1;
         }
-        let mut parts = vec![format!("{} item(s)", self.items.len())];
+        let mut parts = vec![format!(
+            "{} {}",
+            self.items.len(),
+            if self.items.len() == 1 {
+                "item"
+            } else {
+                "items"
+            }
+        )];
         for status in [
             "queued",
             "downloading",
@@ -1565,6 +1710,9 @@ impl WorkshopApp {
     }
 
     fn poll_clipboard(&mut self, ctx: &egui::Context) {
+        if self.any_modal_open() || !ctx.input(|input| input.focused) {
+            return;
+        }
         if self.last_clip_poll.elapsed() < Duration::from_millis(600) {
             return;
         }
@@ -1580,17 +1728,26 @@ impl WorkshopApp {
             return;
         }
         self.last_clip = text.clone();
-        if let Some(fileid) = workshop_api::extract_workshop_id(&text) {
-            if workshop_api::extract_workshop_id(&self.item_input) != Some(fileid) {
-                self.item_input = text;
-                self.focus_item = true;
-                self.tab = Tab::Single;
-                ctx.request_repaint();
+        if let Some(fileid) = workshop_api::extract_workshop_url_id(&text) {
+            match self.tab {
+                Tab::Single => {
+                    if workshop_api::extract_workshop_id(&self.item_input) != Some(fileid) {
+                        self.item_input = text;
+                        self.focus_item = true;
+                        ctx.request_repaint();
+                    }
+                }
+                Tab::Batch => {
+                    if self.batch_input.trim() != text {
+                        self.batch_input = text;
+                        ctx.request_repaint();
+                    }
+                }
             }
             return;
         }
-        if let Some(appid) = workshop_api::extract_app_id(&text) {
-            if appid > 0 {
+        if let Some(appid) = workshop_api::extract_app_url_id(&text) {
+            if appid > 0 && self.game_input.trim() != text {
                 self.game_input = text;
                 ctx.request_repaint();
             }
@@ -1598,13 +1755,14 @@ impl WorkshopApp {
     }
 
     fn draw_header(&mut self, ctx: &egui::Context) {
-        let (auth_text, auth_color) = self.auth_label();
+        let (auth_text, auth_dot, auth_color) = self.auth_badge();
         let can_login = !self.settings.anonymous && !self.login_running;
         let mut open_settings = false;
         let mut open_login = false;
         let mut open_workshop = false;
 
         egui::TopBottomPanel::top("header")
+            .show_separator_line(true)
             .frame(
                 Frame::NONE
                     .fill(HEADER_BG)
@@ -1615,41 +1773,35 @@ impl WorkshopApp {
                     if let Some(logo) = &self.logo {
                         ui.add(
                             egui::Image::new(logo)
-                                .fit_to_exact_size(Vec2::splat(36.0))
-                                .corner_radius(2.0),
+                                .fit_to_exact_size(Vec2::splat(34.0))
+                                .corner_radius(4.0),
                         );
+                        ui.add_space(4.0);
                     }
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("WorkshopDL")
-                                .size(21.0)
-                                .strong()
-                                .color(TEXT),
-                        );
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("WorkshopDL").size(19.0).strong().color(TEXT));
                         ui.label(
                             RichText::new("Steam Workshop downloader")
-                                .size(11.0)
+                                .size(10.5)
                                 .color(MUTED),
                         );
                     });
-                    ui.add_space(14.0);
-                    Frame::NONE
-                        .fill(CARD_BG)
-                        .corner_radius(2.0)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .inner_margin(Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&auth_text).size(11.5).color(auth_color));
-                        });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(5.0);
+                        draw_status_pill(ui, &auth_text, auth_dot, auth_color);
+                    });
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Steam Workshop").clicked() {
                             open_workshop = true;
                         }
-                        if ui.button("Account ...").clicked() {
+                        if ui.button("Account").clicked() {
                             open_settings = true;
                         }
                         if ui
-                            .add_enabled(can_login, Button::new("Login ..."))
+                            .add_enabled(can_login, Button::new("Login"))
                             .on_hover_text(if self.settings.anonymous {
                                 "Uncheck Anonymous mode to sign in with a Steam account."
                             } else {
@@ -1659,14 +1811,19 @@ impl WorkshopApp {
                         {
                             open_login = true;
                         }
-                        if self.login_running {
-                            ui.spinner();
-                        }
                     });
                 });
+            });
 
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
+        egui::TopBottomPanel::top("toolbar")
+            .show_separator_line(true)
+            .frame(
+                Frame::NONE
+                    .fill(TOOLBAR_BG)
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
                     if ui
                         .checkbox(&mut self.settings.anonymous, "Anonymous mode")
                         .on_hover_text(
@@ -1681,12 +1838,14 @@ impl WorkshopApp {
                             "[auth] account mode enabled"
                         });
                     }
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     ui.label(RichText::new("Provider").size(11.0).color(MUTED));
                     let mut provider = self.settings.provider.clone();
                     ComboBox::from_id_salt("provider")
                         .selected_text(provider_label(&provider))
-                        .width(132.0)
+                        .width(124.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut provider,
@@ -1707,7 +1866,9 @@ impl WorkshopApp {
                             provider_label(&self.settings.provider)
                         ));
                     }
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     if ui
                         .checkbox(&mut self.settings.auto_open, "Auto-open folder")
                         .on_hover_text(
@@ -1722,32 +1883,41 @@ impl WorkshopApp {
                             "[open] auto-open disabled"
                         });
                     }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{} supported games", games::all().len()))
-                            .size(10.0)
-                            .color(DIM),
-                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} supported games", games::all().len()))
+                                .size(10.5)
+                                .color(DIM),
+                        );
+                    });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Save to").size(11.0).color(MUTED));
-                    let width = (ui.available_width() - 190.0).max(180.0);
-                    let response = ui.add(
-                        TextEdit::singleline(&mut self.settings.output_dir)
-                            .desired_width(width)
-                            .hint_text("Download folder"),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(48.0, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Save to").size(11.0).color(MUTED));
+                        },
                     );
-                    if response.changed() {
-                        self.settings_dirty = true;
-                    }
-                    if ui.button("Browse ...").clicked() {
-                        self.pick_output();
-                    }
-                    if ui.button("Open").clicked() {
-                        self.open_output();
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Open").clicked() {
+                            self.open_output();
+                        }
+                        if ui.button("Browse").clicked() {
+                            self.pick_output();
+                        }
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.settings.output_dir)
+                                .margin(Margin::symmetric(8, 5))
+                                .desired_width(ui.available_width().max(120.0))
+                                .hint_text("Download folder"),
+                        );
+                        if response.changed() {
+                            self.settings_dirty = true;
+                        }
+                    });
                 });
             });
 
@@ -1763,17 +1933,17 @@ impl WorkshopApp {
         }
     }
 
-    fn auth_label(&self) -> (String, Color32) {
+    fn auth_badge(&self) -> (String, Color32, Color32) {
         if self.settings.anonymous {
-            return ("Steam: anonymous mode".to_string(), MUTED);
+            return ("Anonymous".to_string(), DIM, MUTED);
         }
         if self.login_running {
-            return ("Steam: signing in ...".to_string(), BLUE);
+            return ("Signing in...".to_string(), BLUE, BLUE);
         }
         if self.settings.username.trim().is_empty() {
-            return ("Steam: account mode — no username set".to_string(), YELLOW);
+            return ("No username set".to_string(), YELLOW, YELLOW);
         }
-        (format!("Steam account: {}", self.settings.username), TEXT)
+        (format!("Steam: {}", self.settings.username), GREEN, TEXT)
     }
 
     fn draw_status_bar(&mut self, ctx: &egui::Context) {
@@ -1783,16 +1953,19 @@ impl WorkshopApp {
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
             .map(|(text, _)| text.clone());
         let activity = if self.queue_run.running {
-            Some("Batch download running")
+            Some("Batch download running...")
         } else if self.single_run.running {
-            Some("Downloading item")
+            Some("Downloading item...")
+        } else if self.single_resolving {
+            Some("Resolving item...")
         } else if self.login_running {
-            Some("Signing in to Steam")
+            Some("Signing in to Steam...")
         } else {
             None
         };
 
         egui::TopBottomPanel::bottom("status")
+            .show_separator_line(true)
             .frame(
                 Frame::NONE
                     .fill(HEADER_BG)
@@ -1806,19 +1979,23 @@ impl WorkshopApp {
                         ui.spinner();
                         ui.label(RichText::new(text).size(11.0).color(BLUE));
                     } else {
-                        ui.label(RichText::new("Ready").size(11.0).color(MUTED));
+                        ui.label(RichText::new("Ready").size(11.0).color(DIM));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.toggle_value(&mut self.show_log, "Log");
+                        let log_label = if self.show_log {
+                            "Hide Log"
+                        } else {
+                            "Show Log"
+                        };
+                        if subtle_button(ui, log_label, self.show_log) {
+                            self.show_log = !self.show_log;
+                        }
                         ui.separator();
                         ui.label(
                             RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(10.0)
+                                .size(10.5)
                                 .color(DIM),
                         );
-                        if self.login_running {
-                            ui.spinner();
-                        }
                     });
                 });
             });
@@ -1828,10 +2005,14 @@ impl WorkshopApp {
         if !self.show_log {
             return;
         }
+        let mut copy_log = false;
+        let mut clear_log = false;
+
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
-            .default_height(150.0)
-            .height_range(76.0..=360.0)
+            .show_separator_line(true)
+            .default_height(148.0)
+            .height_range(80.0..=340.0)
             .frame(
                 Frame::NONE
                     .fill(CARD_BG)
@@ -1840,18 +2021,21 @@ impl WorkshopApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Activity").size(11.5).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("({})", self.log.len()))
+                            .size(10.5)
+                            .color(DIM),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.log.clear();
+                        if subtle_button(ui, "Clear", false) {
+                            clear_log = true;
                         }
-                        ui.label(
-                            RichText::new(format!("{} lines", self.log.len()))
-                                .size(9.5)
-                                .color(DIM),
-                        );
+                        if subtle_button(ui, "Copy", false) {
+                            copy_log = true;
+                        }
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
@@ -1860,77 +2044,119 @@ impl WorkshopApp {
                         for line in &self.log[start..] {
                             ui.add(
                                 Label::new(
-                                    RichText::new(line).monospace().size(10.5).color(LOG_TEXT),
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(log_line_color(line)),
                                 )
                                 .wrap(),
                             );
                         }
                     });
             });
+
+        if copy_log {
+            self.copy_log_to_clipboard();
+        }
+        if clear_log {
+            self.log.clear();
+        }
     }
 
     fn draw_single_tab(&mut self, ui: &mut Ui) {
         let mut start = false;
         let mut stop = false;
+        let mut queue_item = false;
         let mut open_picker = false;
+
+        let available_height = ui.available_height();
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Game").size(11.0).color(MUTED));
-                    ui.add(
-                        TextEdit::singleline(&mut self.game_input)
-                            .hint_text("Optional — auto-detected from the link")
-                            .desired_width(360.0),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(48.0, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Game").size(11.0).color(MUTED));
+                        },
                     );
-                    if ui.button("Browse games").clicked() {
-                        open_picker = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Browse games").clicked() {
+                            open_picker = true;
+                        }
+                        if !self.game_input.is_empty() && subtle_button(ui, "Clear", false) {
+                            self.game_input.clear();
+                        }
+                        ui.add(
+                            TextEdit::singleline(&mut self.game_input)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text("Optional (auto-detected from link)")
+                                .desired_width(ui.available_width().max(120.0)),
+                        );
+                    });
                 });
-                let (_, hint) = games::resolve_input(&self.game_input);
-                if hint.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "Leave empty to detect the game from the workshop link or the Steam API.",
-                        )
-                        .size(10.5)
-                        .color(DIM),
-                    );
-                } else {
-                    let color = if hint.starts_with('→') { GREEN } else { YELLOW };
-                    ui.label(RichText::new(&hint).size(10.5).color(color));
+
+                let (resolved_game, hint) = games::resolve_input(&self.game_input);
+                if !hint.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(56.0);
+                        let color = if resolved_game.is_some() {
+                            GREEN
+                        } else {
+                            YELLOW
+                        };
+                        ui.label(RichText::new(&hint).size(10.5).color(color));
+                    });
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Item").size(11.0).color(MUTED));
-                    let response = ui.add(
-                        TextEdit::singleline(&mut self.item_input)
-                            .hint_text(
-                                "Workshop item URL or published file ID — multiple IDs go to Batch",
-                            )
-                            .desired_width(f32::INFINITY),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(48.0, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Item").size(11.0).color(MUTED));
+                        },
                     );
-                    if self.focus_item {
-                        response.request_focus();
-                        self.focus_item = false;
-                    }
-                    if response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    {
-                        start = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.item_input.is_empty() && subtle_button(ui, "Clear", false) {
+                            self.item_input.clear();
+                        }
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.item_input)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text(
+                                    "Steam Workshop URL or file ID (multiple IDs go to Batch)",
+                                )
+                                .desired_width(ui.available_width().max(120.0)),
+                        );
+                        if self.focus_item {
+                            response.request_focus();
+                            self.focus_item = false;
+                        }
+                        if response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            start = true;
+                        }
+                    });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
+                let has_item = self.single_item.is_some();
                 let (title, subtitle, description, fileid, status, busy) = {
                     let item = self.single_item.as_ref();
                     (
                         item.map(|item| item.title.clone())
                             .unwrap_or_else(|| "No item loaded".to_string()),
                         item.map(|item| {
-                            format!("App {}  ·  File {}", item.appid, item.fileid)
+                            if let Some(game) = games::name_for(item.appid) {
+                                format!("{game}  ·  App {}  ·  File {}", item.appid, item.fileid)
+                            } else {
+                                format!("App {}  ·  File {}", item.appid, item.fileid)
+                            }
                         })
                         .unwrap_or_default(),
                         item.map(|item| item.description.clone())
@@ -1943,132 +2169,159 @@ impl WorkshopApp {
                 };
                 let preview = fileid.and_then(|id| self.previews.get(&id).cloned());
                 let placeholder = if self.single_resolving {
-                    "Loading ..."
+                    "Loading..."
                 } else {
                     "No preview"
                 };
+                let desc_max_height = (available_height - 210.0).clamp(96.0, 260.0);
 
                 Frame::NONE
                     .fill(CARD_BG)
-                    .corner_radius(2.0)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(12)
+                    .corner_radius(4.0)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(14)
                     .show(ui, |ui| {
+                        let min_card_height = if has_item {
+                            (available_height - 175.0).clamp(140.0, 280.0)
+                        } else {
+                            120.0
+                        };
+                        ui.set_min_height(min_card_height);
                         ui.horizontal_top(|ui| {
-                            draw_preview(ui, preview.as_deref(), 112.0, placeholder);
-                            ui.add_space(12.0);
+                            draw_preview(ui, preview.as_deref(), 120.0, placeholder);
+                            ui.add_space(14.0);
                             ui.vertical(|ui| {
-                                ui.set_width(ui.available_width().max(120.0));
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&title).size(17.0).strong().color(TEXT),
-                                    )
-                                    .truncate(),
-                                );
-                                if !subtitle.is_empty() {
+                                ui.set_width(ui.available_width().max(140.0));
+                                if has_item {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&title).size(16.5).strong().color(TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !subtitle.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(&subtitle)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(BLUE),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
+                                    let text = if description.is_empty() {
+                                        if busy {
+                                            "Loading item details...".to_string()
+                                        } else {
+                                            "No description provided by the author.".to_string()
+                                        }
+                                    } else {
+                                        description
+                                    };
+                                    ScrollArea::vertical()
+                                        .max_height(desc_max_height)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(text).size(12.0).color(MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                } else {
+                                    ui.add_space(24.0);
                                     ui.label(
-                                        RichText::new(&subtitle)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(MUTED),
+                                        RichText::new(if self.single_resolving {
+                                            "Resolving Workshop item..."
+                                        } else {
+                                            "No item loaded"
+                                        })
+                                        .size(16.0)
+                                        .strong()
+                                        .color(if self.single_resolving { BLUE } else { MUTED }),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(
+                                                "Paste a Steam Workshop URL or file ID above and press Download. Collections and multiple IDs are sent to Batch Download automatically.",
+                                            )
+                                            .size(11.5)
+                                            .color(DIM),
+                                        )
+                                        .wrap(),
                                     );
                                 }
-                                ui.add_space(5.0);
-                                let text = if description.is_empty() {
-                                    if busy {
-                                        "Loading item details ...".to_string()
-                                    } else {
-                                        "No description available.".to_string()
-                                    }
-                                } else {
-                                    description
-                                };
-                                ScrollArea::vertical()
-                                    .max_height(96.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(text).size(12.0).color(MUTED),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
                             });
                         });
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let can_start = !self.single_run.running
                         && !self.queue_run.running
                         && !self.single_resolving
                         && !self.login_running;
-                    if primary_button(ui, "Download Item", can_start, 150.0, 34.0) {
+                    if primary_button(ui, "Download Item", can_start, 144.0, 34.0) {
                         start = true;
                     }
                     if ui
                         .add_enabled(
+                            !self.item_input.trim().is_empty(),
+                            Button::new("Add to Batch").min_size(Vec2::new(98.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        queue_item = true;
+                    }
+                    if ui
+                        .add_enabled(
                             self.single_run.running || self.single_resolving,
-                            Button::new("Stop").min_size(Vec2::new(70.0, 34.0)),
+                            Button::new("Stop").min_size(Vec2::new(66.0, 34.0)),
                         )
                         .clicked()
                     {
                         stop = true;
                     }
-                    ui.add_space(8.0);
+
+                    ui.add_space(10.0);
                     let value = self.single_progress.unwrap_or(0.0);
                     let active = self.single_run.running || self.single_resolving;
-                    let color = if status == "done" {
-                        GREEN
-                    } else if status == "failed" {
-                        RED
+                    let color = status_color(&status);
+                    let status_text = if active && value > 0.0 {
+                        format!("{} ({:.0}%)", nice(&status), value * 100.0)
                     } else {
-                        BLUE
+                        nice(&status)
                     };
-                    let fill = if value <= 0.0 && !active {
-                        Color32::TRANSPARENT
-                    } else {
-                        color
-                    };
-                    ui.add(
-                        ProgressBar::new(value)
-                            .desired_width(180.0)
-                            .desired_height(18.0)
-                            .fill(fill)
-                            .corner_radius(2.0)
-                            .animate(active),
-                    );
-                    ui.label(
-                        RichText::new(nice(&status))
-                            .size(11.0)
-                            .color(status_color(&status)),
-                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(&status_text).size(11.5).strong().color(color));
+                        ui.add_space(8.0);
+                        let bar_width = ui.available_width().max(80.0);
+                        draw_progress_bar(ui, value, active, color, bar_width, 10.0);
+                    });
                 });
 
-                ui.add_space(6.0);
-                let message_color = status_color(&self.single_status);
-                ui.add(
-                    Label::new(
-                        RichText::new(&self.single_message)
-                            .size(12.0)
-                            .color(message_color),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "The app id is detected automatically. Collections and multiple IDs are added to the Batch tab.",
-                    )
-                    .size(10.5)
-                    .color(DIM),
-                );
+                if !self.single_message.trim().is_empty() {
+                    ui.add_space(6.0);
+                    let message_color = status_color(&self.single_status);
+                    ui.add(
+                        Label::new(
+                            RichText::new(&self.single_message)
+                                .size(11.5)
+                                .color(message_color),
+                        )
+                        .wrap(),
+                    );
+                }
             });
 
         if open_picker {
             self.game_search.clear();
             self.game_picker_open = true;
+        }
+        if queue_item {
+            self.add_single_input_to_queue();
         }
         if start {
             self.begin_single();
@@ -2087,73 +2340,105 @@ impl WorkshopApp {
         let mut stop = false;
         let mut clear = false;
 
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add To Queue").clicked() {
-                add = true;
-            }
-            if ui.button("Import List ...").clicked() {
-                import = true;
-            }
-            if ui.button("Export Queue ...").clicked() {
-                export = true;
-            }
-            if ui.button("Open Output").clicked() {
-                open_output = true;
-            }
-            ui.separator();
-            ui.label(
-                RichText::new("App ids are detected automatically.")
-                    .size(10.0)
-                    .color(DIM),
-            );
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Add to Queue").clicked() {
+                    add = true;
+                }
+                let response = ui.add(
+                    TextEdit::singleline(&mut self.batch_input)
+                        .margin(Margin::symmetric(8, 5))
+                        .hint_text("Paste Workshop URLs, collection links, or file IDs...")
+                        .desired_width(ui.available_width().max(140.0)),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    add = true;
+                }
+            });
         });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
             let can_start = !self.queue_run.running
                 && !self.single_run.running
                 && !self.login_running
                 && !self.items.is_empty();
-            if primary_button(ui, "Start Download", can_start, 140.0, 32.0) {
+            if primary_button(ui, "Start Download", can_start, 138.0, 32.0) {
                 start = true;
             }
             if ui
                 .add_enabled(
                     self.queue_run.running,
-                    Button::new("Stop").min_size(Vec2::new(64.0, 32.0)),
+                    Button::new("Stop").min_size(Vec2::new(62.0, 32.0)),
                 )
                 .clicked()
             {
                 stop = true;
             }
+            let has_finished = self
+                .items
+                .iter()
+                .any(|item| matches!(item.status.as_str(), "done" | "failed" | "cancelled"));
             if ui
-                .add_enabled(!self.queue_run.running, Button::new("Clear Finished"))
+                .add_enabled(
+                    !self.queue_run.running && has_finished,
+                    Button::new("Clear Finished").min_size(Vec2::new(0.0, 32.0)),
+                )
                 .clicked()
             {
                 clear = true;
             }
-            ui.separator();
-            ui.label(RichText::new(self.summary()).size(10.5).color(MUTED));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Open Folder").clicked() {
+                    open_output = true;
+                }
+                if ui
+                    .add_enabled(!self.items.is_empty(), Button::new("Export"))
+                    .clicked()
+                {
+                    export = true;
+                }
+                if ui.button("Import").clicked() {
+                    import = true;
+                }
+            });
         });
+
+        if !self.items.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(self.summary()).size(11.0).color(MUTED));
+        }
         ui.add_space(8.0);
 
         if self.items.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("The queue is empty")
-                            .size(16.0)
-                            .strong()
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Paste workshop links into the Item tab and use Add To Queue, or import a list.",
-                        )
-                        .size(11.0)
-                        .color(DIM),
-                    );
+            Frame::NONE
+                .fill(CARD_BG)
+                .corner_radius(4.0)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .inner_margin(24)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(ui.available_height().max(120.0));
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Queue is empty")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Paste Workshop URLs, collection links, or file IDs above, or import a text list.",
+                                )
+                                .size(11.5)
+                                .color(DIM),
+                            );
+                        });
+                    });
                 });
-            });
         } else {
             let mut actions = Vec::new();
             let queue_running = self.queue_run.running;
@@ -2178,15 +2463,18 @@ impl WorkshopApp {
 
                         Frame::NONE
                             .fill(CARD_BG)
-                            .corner_radius(2.0)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .inner_margin(9)
+                            .corner_radius(4.0)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(10)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     draw_preview(ui, preview.as_deref(), 54.0, "");
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
+                                    let controls_reserve = 320.0;
                                     ui.vertical(|ui| {
-                                        ui.set_width((ui.available_width() - 330.0).max(150.0));
+                                        ui.set_width(
+                                            (ui.available_width() - controls_reserve).max(160.0),
+                                        );
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{:>2}.", index + 1))
@@ -2204,11 +2492,19 @@ impl WorkshopApp {
                                                 .truncate(),
                                             );
                                         });
-                                        ui.label(
-                                            RichText::new(format!("App {appid}  ·  File {fileid}"))
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(MUTED),
+                                        let meta = if let Some(game) = games::name_for(appid) {
+                                            format!("{game}  ·  App {appid}  ·  File {fileid}")
+                                        } else {
+                                            format!("App {appid}  ·  File {fileid}")
+                                        };
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(meta)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(MUTED),
+                                            )
+                                            .truncate(),
                                         );
                                         let short = short_description(&description, 150);
                                         if !short.is_empty() {
@@ -2231,7 +2527,7 @@ impl WorkshopApp {
                                             actions.push(RowAction::Remove(id));
                                         }
                                         if ui
-                                            .add_enabled(can_down, Button::new("Dn").small())
+                                            .add_enabled(can_down, Button::new("Down").small())
                                             .clicked()
                                         {
                                             actions.push(RowAction::MoveDown(id));
@@ -2250,16 +2546,17 @@ impl WorkshopApp {
                                         }
                                         ui.add_space(6.0);
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(138.0, 40.0),
+                                            Vec2::new(124.0, 38.0),
                                             Layout::top_down(Align::RIGHT),
                                             |ui| {
                                                 ui.label(
                                                     RichText::new(nice(&status))
-                                                        .size(11.5)
+                                                        .size(11.0)
+                                                        .strong()
                                                         .color(color),
                                                 )
                                                 .on_hover_text(if detail.is_empty() {
-                                                    status.clone()
+                                                    nice(&status)
                                                 } else {
                                                     detail.clone()
                                                 });
@@ -2268,25 +2565,15 @@ impl WorkshopApp {
                                                 } else {
                                                     progress.unwrap_or(0.0)
                                                 };
-                                                let fill = if value <= 0.0 && !active {
-                                                    Color32::TRANSPARENT
-                                                } else {
-                                                    color
-                                                };
-                                                ui.add(
-                                                    ProgressBar::new(value)
-                                                        .desired_width(128.0)
-                                                        .desired_height(6.0)
-                                                        .fill(fill)
-                                                        .corner_radius(1.0)
-                                                        .animate(active),
+                                                draw_progress_bar(
+                                                    ui, value, active, color, 118.0, 6.0,
                                                 );
                                             },
                                         );
                                     });
                                 });
                             });
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                     }
                 });
             for action in actions {
@@ -2295,7 +2582,7 @@ impl WorkshopApp {
         }
 
         if add {
-            self.add_input_to_queue();
+            self.add_batch_input_to_queue();
         }
         if import {
             self.import_list();
@@ -2322,13 +2609,14 @@ impl WorkshopApp {
             return;
         }
         let busy = self.login_running || self.queue_run.running || self.single_run.running;
-        let mut close = false;
+        let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut save = false;
         let mut login_now = false;
         let mut browse = false;
         let mut open_folder = false;
 
         egui::Window::new("Account & Settings")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(470.0)
@@ -2337,6 +2625,7 @@ impl WorkshopApp {
                 ui.label(RichText::new("Steam account").size(13.0).strong());
                 ui.add(
                     TextEdit::singleline(&mut self.settings_draft.username)
+                        .margin(Margin::symmetric(8, 5))
                         .hint_text("Steam username")
                         .desired_width(f32::INFINITY),
                 );
@@ -2346,26 +2635,29 @@ impl WorkshopApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Anonymous mode downloads public items only. Signing in also caches a Steam Guard token for later downloads.",
+                        "Anonymous mode downloads public items only. Signing in caches a Steam Guard token for later downloads.",
                     )
-                    .size(10.0)
+                    .size(10.5)
                     .color(DIM),
                 );
 
                 ui.add_space(10.0);
                 ui.label(RichText::new("Output folder").size(13.0).strong());
                 ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.settings_draft.output_dir)
-                            .desired_width(330.0),
-                    );
-                    if ui.button("Browse ...").clicked() {
-                        browse = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Browse").clicked() {
+                            browse = true;
+                        }
+                        ui.add(
+                            TextEdit::singleline(&mut self.settings_draft.output_dir)
+                                .margin(Margin::symmetric(8, 5))
+                                .desired_width(ui.available_width().max(180.0)),
+                        );
+                    });
                 });
                 ui.label(
-                    RichText::new("Finished items are moved to APPID/FILEID folders here.")
-                        .size(10.0)
+                    RichText::new("Downloaded items are stored in APPID/FILEID folders here.")
+                        .size(10.5)
                         .color(DIM),
                 );
 
@@ -2391,12 +2683,15 @@ impl WorkshopApp {
                     "Open the output folder when a download finishes",
                 );
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if primary_button(ui, "Save", true, 84.0, 28.0) {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(Button::new("Cancel").min_size(Vec2::new(68.0, 28.0)))
+                        .clicked()
+                    {
                         close = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2418,17 +2713,20 @@ impl WorkshopApp {
 
         if browse {
             let mut dialog = rfd::FileDialog::new();
-            if !self.settings_draft.output_dir.trim().is_empty() {
-                dialog = dialog.set_directory(self.settings_draft.output_dir.trim());
+            let current = util::expand_path(&self.settings_draft.output_dir);
+            if current.is_dir() {
+                dialog = dialog.set_directory(&current);
             }
             if let Some(path) = dialog.pick_folder() {
                 self.settings_draft.output_dir = path.to_string_lossy().into_owned();
             }
         }
         if open_folder {
-            let path = PathBuf::from(self.settings_draft.output_dir.trim());
-            let _ = fs::create_dir_all(&path);
-            util::open_path(&path);
+            let path = util::expand_path(&self.settings_draft.output_dir);
+            if !path.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(&path);
+                util::open_path(&path);
+            }
         }
         if save {
             self.apply_draft();
@@ -2450,9 +2748,10 @@ impl WorkshopApp {
         if !self.game_picker_open {
             return;
         }
-        let mut close = false;
+        let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut chosen: Option<String> = None;
         egui::Window::new("Choose a game")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
             .default_width(430.0)
@@ -2461,18 +2760,19 @@ impl WorkshopApp {
             .show(ctx, |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.game_search)
-                        .hint_text("Search by game name or app id ...")
+                        .margin(Margin::symmetric(8, 5))
+                        .hint_text("Search by game name or App ID...")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ScrollArea::vertical()
-                    .max_height(340.0)
+                    .max_height(330.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let results = games::search(&self.game_search, 300);
                         if results.is_empty() {
                             ui.label(
-                                RichText::new("No matching game. Paste an app id instead.")
+                                RichText::new("No matching game. Paste an App ID instead.")
                                     .size(11.0)
                                     .color(MUTED),
                             );
@@ -2484,7 +2784,7 @@ impl WorkshopApp {
                             }
                         }
                     });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if ui.button("Close").clicked() {
                     close = true;
                 }
@@ -2502,7 +2802,7 @@ impl WorkshopApp {
             return;
         };
         let mut submit = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let title = if dialog.manual {
             "Steam Login"
         } else {
@@ -2510,6 +2810,7 @@ impl WorkshopApp {
         };
 
         egui::Window::new(title)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
@@ -2535,12 +2836,14 @@ impl WorkshopApp {
                 ui.label(RichText::new("Username").size(10.5).color(MUTED));
                 let user_response = ui.add(
                     TextEdit::singleline(&mut dialog.username)
+                        .margin(Margin::symmetric(8, 5))
                         .hint_text("Steam username")
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(RichText::new("Password").size(10.5).color(MUTED));
                 let password_response = ui.add(
                     TextEdit::singleline(&mut dialog.password)
+                        .margin(Margin::symmetric(8, 5))
                         .password(true)
                         .hint_text("Password")
                         .desired_width(f32::INFINITY),
@@ -2550,17 +2853,20 @@ impl WorkshopApp {
                 }
                 ui.label(
                     RichText::new(
-                        "The password is passed straight to SteamCMD. A Steam Guard code is requested in the next dialog.",
+                        "The password is passed straight to SteamCMD and is never saved. Steam Guard codes are prompted in the next dialog.",
                     )
-                    .size(9.5)
+                    .size(10.0)
                     .color(DIM),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Sign In", true, 84.0, 28.0) {
                         submit = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(Button::new("Cancel").min_size(Vec2::new(68.0, 28.0)))
+                        .clicked()
+                    {
                         cancel = true;
                     }
                 });
@@ -2601,9 +2907,10 @@ impl WorkshopApp {
             return;
         };
         let mut submit = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
         egui::Window::new("Steam Guard")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(360.0)
@@ -2619,18 +2926,22 @@ impl WorkshopApp {
                 ui.add_space(6.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut dialog.code)
+                        .margin(Margin::symmetric(8, 5))
                         .hint_text("Guard code")
                         .desired_width(f32::INFINITY),
                 );
                 if let Some(error) = &dialog.error {
                     ui.label(RichText::new(error).size(10.5).color(RED));
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Submit", true, 84.0, 28.0) {
                         submit = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(Button::new("Cancel").min_size(Vec2::new(68.0, 28.0)))
+                        .clicked()
+                    {
                         cancel = true;
                     }
                 });
@@ -2661,8 +2972,8 @@ impl eframe::App for WorkshopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.closing.is_none() && ctx.input(|input| input.viewport().close_requested()) {
             self.cancel_all();
-            self.save_settings();
             self.save_window_size(ctx);
+            self.save_settings();
             self.closing = Some(Instant::now());
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -2694,42 +3005,66 @@ impl eframe::App for WorkshopApp {
         self.draw_log_panel(ctx);
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 10)))
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(16, 12)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                let batch_label = if self.items.is_empty() {
+                    "Batch Download".to_string()
+                } else {
+                    format!("Batch Download ({})", self.items.len())
+                };
+                let bar_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if tab_button(ui, self.tab == Tab::Single, "Item Download") {
                         self.tab = Tab::Single;
                     }
-                    if tab_button(ui, self.tab == Tab::Batch, "Batch Download") {
+                    if tab_button(ui, self.tab == Tab::Batch, &batch_label) {
                         self.tab = Tab::Batch;
                     }
                 });
-                ui.add_space(8.0);
+                let baseline_y = bar_resp.response.rect.bottom();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(ui.min_rect().left(), baseline_y),
+                        egui::pos2(ui.max_rect().right(), baseline_y),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                ui.add_space(10.0);
                 match self.tab {
                     Tab::Single => self.draw_single_tab(ui),
                     Tab::Batch => self.draw_batch_tab(ui),
                 }
             });
 
+        if self.any_modal_open() {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("modal-backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (_, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, Color32::from_black_alpha(128));
+                    let _ = response;
+                });
+        }
+
         self.draw_settings(ctx);
         self.draw_game_picker(ctx);
         self.draw_login_dialog(ctx);
         self.draw_guard_dialog(ctx);
 
-        let animating = self
-            .previews
-            .values()
-            .any(|preview| matches!(preview.as_ref(), PreviewData::Gif { .. }));
+        let focused = ctx.input(|input| input.focused);
+        let animating = self.has_visible_gif();
         if animating
             || self.queue_run.running
             || self.single_run.running
             || self.login_running
             || self.single_resolving
             || self.closing.is_some()
-            || self.notice.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else {
+        } else if self.notice.is_some() || (focused && self.clipboard.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(600));
         }
     }
@@ -2750,8 +3085,8 @@ fn setup_style(ctx: &egui::Context) {
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = CARD_BG;
     style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.window_corner_radius = CornerRadius::same(2);
-    style.visuals.menu_corner_radius = CornerRadius::same(2);
+    style.visuals.window_corner_radius = CornerRadius::same(6);
+    style.visuals.menu_corner_radius = CornerRadius::same(4);
     style.visuals.extreme_bg_color = INPUT_BG;
     style.visuals.faint_bg_color = CARD_ALT;
     style.visuals.code_bg_color = INPUT_BG;
@@ -2762,30 +3097,32 @@ fn setup_style(ctx: &egui::Context) {
     style.visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     style.visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x22, 0x34, 0x4a);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x22, 0x34, 0x4a);
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    style.visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    style.visuals.widgets.inactive.bg_fill = BTN_BG;
+    style.visuals.widgets.inactive.weak_bg_fill = BTN_BG;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2a, 0x47, 0x5e);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2a, 0x47, 0x5e);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    style.visuals.widgets.hovered.bg_fill = BTN_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = BTN_HOVER;
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(0x34, 0x5d, 0x7c);
-    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x34, 0x5d, 0x7c);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    style.visuals.widgets.active.bg_fill = BTN_ACTIVE;
+    style.visuals.widgets.active.weak_bg_fill = BTN_ACTIVE;
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BLUE);
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.visuals.widgets.active.corner_radius = CornerRadius::same(2);
-    style.visuals.widgets.open.bg_fill = Color32::from_rgb(0x2a, 0x47, 0x5e);
-    style.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(0x2a, 0x47, 0x5e);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    style.visuals.widgets.open.bg_fill = BTN_HOVER;
+    style.visuals.widgets.open.weak_bg_fill = BTN_HOVER;
     style.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BLUE);
     style.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.visuals.widgets.open.corner_radius = CornerRadius::same(2);
+    style.visuals.widgets.open.corner_radius = CornerRadius::same(4);
     style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(16);
     style.spacing.interact_size.y = 26.0;
     ctx.set_style(style);
 }
@@ -2843,9 +3180,10 @@ fn spawn_resolve_worker(
         match job {
             ResolveJob::Item {
                 purpose,
+                token,
                 fileid,
                 appid,
-            } => perform_resolve(purpose, fileid, appid, &tx, &ctx),
+            } => perform_resolve(purpose, token, fileid, appid, &tx, &ctx),
             ResolveJob::Titles { appid, fileids } => perform_titles(appid, fileids, &tx, &ctx),
         }
     });
@@ -2865,14 +3203,17 @@ fn spawn_preview_worker(
             },
             Err(_) => break,
         };
-        match workshop_api::fetch_preview_bytes(&job.url) {
-            Ok(bytes) => {
+        match workshop_api::fetch_preview_bytes(&job.url)
+            .ok()
+            .and_then(|bytes| decode_preview(&bytes))
+        {
+            Some(decoded) => {
                 let _ = tx.send(AppEvent::Preview {
                     fileid: job.fileid,
-                    bytes,
+                    decoded,
                 });
             }
-            Err(_) => {
+            None => {
                 let _ = tx.send(AppEvent::PreviewFailed { fileid: job.fileid });
             }
         }
@@ -2882,6 +3223,7 @@ fn spawn_preview_worker(
 
 fn perform_resolve(
     purpose: ResolvePurpose,
+    token: u64,
     fileid: u64,
     appid_hint: Option<u64>,
     tx: &Sender<AppEvent>,
@@ -2889,6 +3231,7 @@ fn perform_resolve(
 ) {
     let mut resolved = Resolved {
         purpose,
+        token,
         fileid,
         appid: appid_hint,
         title: None,
@@ -2900,7 +3243,22 @@ fn perform_resolve(
         detail_error: None,
     };
 
-    let collection = workshop_api::get_collection_details(fileid);
+    let (collection, details_result) = thread::scope(|scope| {
+        let collection_handle = scope.spawn(|| workshop_api::get_collection_details(fileid));
+        let details_handle = scope.spawn(|| workshop_api::get_published_file_details(&[fileid]));
+        let collection = collection_handle
+            .join()
+            .unwrap_or(workshop_api::CollectionInfo {
+                is_collection: false,
+                children: Vec::new(),
+                error: Some("Collection lookup interrupted".to_string()),
+            });
+        let details = details_handle
+            .join()
+            .unwrap_or_else(|_| Err("Details lookup interrupted".to_string()));
+        (collection, details)
+    });
+
     if collection.is_collection {
         resolved.is_collection = true;
         resolved.children = collection.children;
@@ -2908,7 +3266,7 @@ fn perform_resolve(
         resolved.resolve_error = Some(error);
     }
 
-    match workshop_api::get_published_file_details(&[fileid]) {
+    match details_result {
         Ok(items) if !items.is_empty() => {
             let item = &items[0];
             if let Some(appid) = workshop_api::item_appid(item) {
@@ -3057,22 +3415,22 @@ fn decode_preview(bytes: &[u8]) -> Option<DecodedPreview> {
 fn draw_preview(ui: &mut Ui, preview: Option<&PreviewData>, size: f32, placeholder: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), INPUT_BG);
+        .rect_filled(rect, CornerRadius::same(4), INPUT_BG);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, BORDER),
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
     if let Some(data) = preview {
         if let Some(texture) = current_texture(data) {
             let uv = cover_uv(texture.size_vec2());
             ui.put(
-                rect,
+                rect.shrink(1.0),
                 egui::Image::new(texture)
-                    .fit_to_exact_size(Vec2::splat(size))
+                    .fit_to_exact_size(Vec2::splat(size - 2.0))
                     .uv(uv)
-                    .corner_radius(2.0),
+                    .corner_radius(3.0),
             );
             return;
         }
@@ -3089,6 +3447,134 @@ fn draw_preview(ui: &mut Ui, preview: Option<&PreviewData>, size: f32, placehold
         FontId::proportional(if size > 80.0 { 11.0 } else { 8.5 }),
         DIM,
     );
+}
+
+fn draw_status_pill(ui: &mut Ui, text: &str, dot_color: Color32, text_color: Color32) {
+    let font = FontId::proportional(11.0);
+    let galley = ui.fonts(|fonts| fonts.layout_no_wrap(text.to_string(), font, text_color));
+    let width = galley.size().x + 30.0;
+    let height = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), CARD_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        3.2,
+        dot_color,
+    );
+    let text_pos = egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, text_color);
+}
+
+fn subtle_button(ui: &mut Ui, text: &str, active: bool) -> bool {
+    let font = FontId::proportional(11.0);
+    let text_width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_string(), font.clone(), MUTED)
+            .size()
+            .x
+    });
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(text_width + 16.0, 22.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        BTN_ACTIVE
+    } else if hovered {
+        BTN_HOVER
+    } else if active {
+        BTN_BG
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke_color = if hovered {
+        BORDER
+    } else if active {
+        BORDER_SUBTLE
+    } else {
+        Color32::TRANSPARENT
+    };
+    let text_color = if hovered || active { TEXT } else { MUTED };
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(4), fill);
+    }
+    if stroke_color != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, text_color);
+    response.clicked()
+}
+
+fn draw_progress_bar(
+    ui: &mut Ui,
+    value: f32,
+    active: bool,
+    color: Color32,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let radius = CornerRadius::same((height / 2.0).round() as u8);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, INPUT_BG);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(1.0);
+    if value > 0.0 {
+        let clamped = value.clamp(0.0, 1.0);
+        let fill_width = (inner.width() * clamped).max(height.min(inner.width()));
+        let fill_rect = egui::Rect::from_min_size(inner.min, Vec2::new(fill_width, inner.height()));
+        painter.rect_filled(fill_rect, radius, color);
+    } else if active {
+        let time = ui.input(|input| input.time) as f32;
+        let segment = (inner.width() * 0.28).max(24.0).min(inner.width());
+        let travel = (inner.width() - segment).max(0.0);
+        let phase = (time * 0.75) % 2.0;
+        let t = if phase <= 1.0 { phase } else { 2.0 - phase };
+        let start_x = inner.left() + travel * t;
+        let fill_rect = egui::Rect::from_min_size(
+            egui::pos2(start_x, inner.top()),
+            Vec2::new(segment, inner.height()),
+        );
+        painter.rect_filled(fill_rect, radius, color);
+    }
+}
+
+fn log_line_color(line: &str) -> Color32 {
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("[failed]")
+        || lower.starts_with("[steamcmd:err]")
+        || lower.contains("error!")
+        || lower.contains("failed:")
+    {
+        RED
+    } else if lower.starts_with("[done]") || lower.contains("finished ->") {
+        GREEN
+    } else if lower.starts_with("[auth]")
+        || lower.starts_with("[session]")
+        || lower.starts_with("[provider]")
+    {
+        BLUE
+    } else {
+        LOG_TEXT
+    }
 }
 
 fn current_texture(data: &PreviewData) -> Option<&TextureHandle> {
@@ -3163,26 +3649,26 @@ fn primary_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32, height
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let fill = if !enabled {
-        Color32::from_rgb(0x3f, 0x4d, 0x22)
+        Color32::from_rgb(0x3a, 0x47, 0x24)
     } else if pressed {
         Color32::from_rgb(0x86, 0xaa, 0x05)
     } else if hovered {
-        Color32::from_rgb(0xba, 0xe2, 0x1e)
+        Color32::from_rgb(0xb8, 0xe0, 0x1a)
     } else {
         ACCENT
     };
     let text_color = if enabled {
         ACCENT_DARK
     } else {
-        Color32::from_rgb(0x80, 0x8d, 0x62)
+        Color32::from_rgb(0x84, 0x91, 0x6a)
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
     painter.text(rect.center(), Align2::CENTER_CENTER, text, font, text_color);
     if hovered {
         painter.rect_stroke(
             rect,
-            CornerRadius::same(2),
+            CornerRadius::same(4),
             Stroke::new(1.0_f32, Color32::from_rgb(0xd8, 0xf6, 0x72)),
             egui::StrokeKind::Inside,
         );
@@ -3191,7 +3677,15 @@ fn primary_button(ui: &mut Ui, text: &str, enabled: bool, min_width: f32, height
 }
 
 fn tab_button(ui: &mut Ui, selected: bool, text: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(132.0, 30.0), egui::Sense::click());
+    let font = FontId::proportional(13.0);
+    let text_width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_string(), font.clone(), TEXT)
+            .size()
+            .x
+    });
+    let width = (text_width + 28.0).max(124.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
     let hovered = response.hovered();
     let fill = if selected {
         CARD_BG
@@ -3201,37 +3695,30 @@ fn tab_button(ui: &mut Ui, selected: bool, text: &str) -> bool {
         Color32::TRANSPARENT
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), fill);
-    if selected {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, BORDER),
-            egui::StrokeKind::Inside,
-        );
+    if fill != Color32::TRANSPARENT {
         painter.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 12.0, rect.bottom() - 3.0),
-                Vec2::new(rect.width() - 24.0, 2.0),
-            ),
-            CornerRadius::same(0),
-            BLUE,
+            rect,
+            CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            fill,
         );
     }
-    let color = if selected {
-        TEXT
-    } else if hovered {
-        BLUE
-    } else {
-        MUTED
-    };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(13.5),
-        color,
-    );
+    if selected {
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.bottom() - 2.0),
+                Vec2::new(rect.width(), 2.0),
+            ),
+            CornerRadius::same(0),
+            ACCENT,
+        );
+    }
+    let color = if selected || hovered { TEXT } else { MUTED };
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     response.clicked()
 }
 
@@ -3319,9 +3806,8 @@ fn value_u64(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-fn item_on_disk(project: &Path, output_dir: &Path, appid: u64, fileid: u64) -> Option<PathBuf> {
+fn staged_item_on_disk(project: &Path, appid: u64, fileid: u64) -> Option<PathBuf> {
     let mut candidates = vec![
-        output_dir.join(appid.to_string()).join(fileid.to_string()),
         project
             .join("steamcmd")
             .join("Steam")
@@ -3378,7 +3864,7 @@ mod tests {
     fn resolves_live_item_with_description() {
         let (tx, rx) = mpsc::channel();
         let ctx = egui::Context::default();
-        perform_resolve(ResolvePurpose::Single, 3863, None, &tx, &ctx);
+        perform_resolve(ResolvePurpose::Single, 1, 3863, None, &tx, &ctx);
         let event = rx
             .recv_timeout(Duration::from_secs(60))
             .expect("resolve timed out");

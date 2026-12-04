@@ -70,7 +70,7 @@ OpenGL development packages.
 
 ```bash
 git clone <repository-url>
-cd Workshop-DL-Linux
+cd WorkshopDL-Linux
 cargo build --release
 ./Project/run.sh
 ```

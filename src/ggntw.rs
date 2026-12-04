@@ -2,13 +2,13 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::jobs::{DownloadItem, Events, ItemResult, RunResult};
-use crate::util::{dir_has_files, human_bytes, move_path, recursive_copy};
+use crate::util::{human_bytes, move_path};
 
 const API_REQUEST: &str = "https://api.ggntw.com/steam.request";
 const API_UPDATE: &str = "https://api.ggntw.com/steam.update";
@@ -25,6 +25,28 @@ const SERVERS: [(&str, &str); 3] = [
 ];
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) WorkshopDL-Linux/2.0";
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(45))
+            .user_agent(USER_AGENT)
+            .build()
+    })
+}
+
+fn ping_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(3))
+            .user_agent(USER_AGENT)
+            .build()
+    })
+}
 
 struct Mirror {
     label: &'static str,
@@ -48,47 +70,39 @@ impl GgNetworkManager {
         cancel: &AtomicBool,
     ) -> RunResult {
         let mut results = Vec::new();
+        let mut cached_mirrors: Option<Vec<Mirror>> = None;
+
         for (index, item) in items.iter().enumerate() {
             if item.cancelled() || cancel.load(Ordering::SeqCst) {
+                let detail = if cancel.load(Ordering::SeqCst) {
+                    "Queue stopped"
+                } else {
+                    "Cancelled"
+                };
                 self.events
-                    .status(item.id, "cancelled", "Queue stopped".to_string(), None);
+                    .status(item.id, "cancelled", detail.to_string(), None);
                 results.push(ItemResult {
                     id: item.id,
                     fileid: item.fileid,
                     status: "cancelled".to_string(),
-                    detail: "Queue stopped".to_string(),
+                    detail: detail.to_string(),
                 });
                 if cancel.load(Ordering::SeqCst) {
-                    for rest in &items[index + 1..] {
-                        if !rest.cancelled() {
-                            self.events.status(
-                                rest.id,
-                                "cancelled",
-                                "Queue stopped".to_string(),
-                                None,
-                            );
-                            results.push(ItemResult {
-                                id: rest.id,
-                                fileid: rest.fileid,
-                                status: "cancelled".to_string(),
-                                detail: "Queue stopped".to_string(),
-                            });
-                        }
-                    }
+                    self.cancel_remaining(&items[index + 1..], &mut results);
                     break;
                 }
                 continue;
             }
 
             self.events
-                .log(format!("[gg] submitting {} to GGNetwork ...", item.label()));
+                .log(format!("[gg] submitting {} to GGNetwork...", item.label()));
             self.events.status(
                 item.id,
                 "downloading",
-                "Submitting to GGNetwork ...".to_string(),
+                "Submitting to GGNetwork...".to_string(),
                 None,
             );
-            match self.download_item(item, output_dir, cancel) {
+            match self.download_item(item, output_dir, cancel, &mut cached_mirrors) {
                 Ok(dest) => {
                     self.events
                         .log(format!("[item] finished -> {}", dest.display()));
@@ -115,22 +129,7 @@ impl GgNetworkManager {
                         detail: "Cancelled".to_string(),
                     });
                     if cancel.load(Ordering::SeqCst) {
-                        for rest in &items[index + 1..] {
-                            if !rest.cancelled() {
-                                self.events.status(
-                                    rest.id,
-                                    "cancelled",
-                                    "Queue stopped".to_string(),
-                                    None,
-                                );
-                                results.push(ItemResult {
-                                    id: rest.id,
-                                    fileid: rest.fileid,
-                                    status: "cancelled".to_string(),
-                                    detail: "Queue stopped".to_string(),
-                                });
-                            }
-                        }
+                        self.cancel_remaining(&items[index + 1..], &mut results);
                         break;
                     }
                 }
@@ -154,11 +153,27 @@ impl GgNetworkManager {
         }
     }
 
+    fn cancel_remaining(&self, remaining: &[DownloadItem], results: &mut Vec<ItemResult>) {
+        for rest in remaining {
+            if !rest.cancelled() {
+                self.events
+                    .status(rest.id, "cancelled", "Queue stopped".to_string(), None);
+                results.push(ItemResult {
+                    id: rest.id,
+                    fileid: rest.fileid,
+                    status: "cancelled".to_string(),
+                    detail: "Queue stopped".to_string(),
+                });
+            }
+        }
+    }
+
     fn download_item(
         &self,
         item: &DownloadItem,
         output_dir: &Path,
         cancel: &AtomicBool,
+        cached_mirrors: &mut Option<Vec<Mirror>>,
     ) -> Result<PathBuf, String> {
         let data = self.submit(item)?;
         let url = self.wait_direct_link(&data, item, cancel)?;
@@ -172,21 +187,24 @@ impl GgNetworkManager {
         let name = data.get("name").and_then(Value::as_str).unwrap_or("");
 
         self.events.log(format!(
-            "[gg] {}: '{}' (app {}, {}) -- link ready",
+            "[gg] {}: '{}' (app {}, {}), link ready",
             item.fileid, name, appid, size
         ));
 
-        let mirrors = self.ping_servers();
-        for mirror in &mirrors {
-            let latency = mirror
-                .latency
-                .map(|value| format!("{value:.0} ms"))
-                .unwrap_or_else(|| "unreachable".to_string());
-            self.events
-                .log(format!("[gg] server {}: {latency}", mirror.label));
-        }
+        let mirrors = cached_mirrors.get_or_insert_with(|| {
+            let measured = self.ping_servers(cancel);
+            for mirror in &measured {
+                let latency = mirror
+                    .latency
+                    .map(|value| format!("{value:.0} ms"))
+                    .unwrap_or_else(|| "unreachable".to_string());
+                self.events
+                    .log(format!("[gg] server {}: {latency}", mirror.label));
+            }
+            measured
+        });
 
-        self.download_and_unpack(&key, item, appid, output_dir, cancel, &size, &mirrors)
+        self.download_and_unpack(&key, item, appid, output_dir, cancel, &size, mirrors)
     }
 
     fn submit(&self, item: &DownloadItem) -> Result<Value, String> {
@@ -227,10 +245,10 @@ impl GgNetworkManager {
 
             if status == "1" && !url.is_empty() && extra < EXTRA_DIRECT_ROUNDS {
                 extra += 1;
+                let preview: String = url.chars().take(40).collect();
                 self.events.log(format!(
-                    "[gg] {}: ad-gated link ({}...), waiting for direct link ...",
-                    item.fileid,
-                    &url[..url.len().min(40)]
+                    "[gg] {}: ad-gated link ({preview}...), waiting for direct link...",
+                    item.fileid
                 ));
             } else if status == "0" || status == "2" {
                 let position = data
@@ -239,9 +257,9 @@ impl GgNetworkManager {
                     .map(value_to_string)
                     .unwrap_or_default();
                 let detail = if position.is_empty() {
-                    "In GGNetwork queue ...".to_string()
+                    "In GGNetwork queue...".to_string()
                 } else {
-                    format!("In GGNetwork queue (position {position}) ...")
+                    format!("In GGNetwork queue (position {position})...")
                 };
                 self.events.status(item.id, "downloading", detail, None);
             } else if status == "3" {
@@ -263,7 +281,15 @@ impl GgNetworkManager {
                     item.fileid
                 ));
             }
-            std::thread::sleep(POLL_INTERVAL);
+
+            let wait_until = Instant::now() + POLL_INTERVAL;
+            while Instant::now() < wait_until {
+                if item.cancelled() || cancel.load(Ordering::SeqCst) {
+                    return Err("__cancelled__".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+
             let id = data.get("id").cloned().unwrap_or(Value::Null);
             data = self.post_json(API_UPDATE, &json!({"id": id}))?;
         }
@@ -296,17 +322,26 @@ impl GgNetworkManager {
         ))
     }
 
-    fn ping_servers(&self) -> Vec<Mirror> {
-        SERVERS
-            .iter()
-            .map(|(label, domain)| Mirror {
-                label,
-                domain,
-                latency: ping_domain(domain),
-            })
-            .collect()
+    fn ping_servers(&self, cancel: &AtomicBool) -> Vec<Mirror> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = SERVERS
+                .iter()
+                .map(|&(label, domain)| {
+                    scope.spawn(move || Mirror {
+                        label,
+                        domain,
+                        latency: ping_domain(domain, cancel),
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn download_and_unpack(
         &self,
         key: &str,
@@ -346,7 +381,7 @@ impl GgNetworkManager {
                 return Err("__cancelled__".to_string());
             }
             self.events
-                .log(format!("[gg] trying mirror {} ...", mirror.label));
+                .log(format!("[gg] trying mirror {}...", mirror.label));
             match self.stream_file(
                 mirror.domain,
                 key,
@@ -374,23 +409,12 @@ impl GgNetworkManager {
             return Err(format!("Could not download from GGNetwork: {last_detail}"));
         }
 
-        let archive = File::open(&tmp_zip)
-            .map_err(|error| format!("Could not open the downloaded archive: {error}"))?;
-        let mut zip = zip::ZipArchive::new(archive)
-            .map_err(|error| format!("Downloaded file is not a valid zip archive: {error}"))?;
-        for index in 0..zip.len() {
-            let mut entry = zip
-                .by_index(index)
-                .map_err(|error| format!("Could not read the downloaded archive: {error}"))?;
-            if entry.is_symlink() {
-                continue;
-            }
-            if !entry.is_dir() {
-                let mut sink = std::io::sink();
-                std::io::copy(&mut entry, &mut sink)
-                    .map_err(|error| format!("Downloaded archive is corrupted: {error}"))?;
-            }
-        }
+        self.events.status(
+            item.id,
+            "verifying",
+            "Unpacking archive...".to_string(),
+            Some(1.0),
+        );
 
         let staging = out_dir.join(".ggntw-extract");
         if staging.exists() {
@@ -440,6 +464,7 @@ impl GgNetworkManager {
         Ok(out_dir)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_file(
         &self,
         domain: &str,
@@ -451,9 +476,8 @@ impl GgNetworkManager {
         label: &str,
     ) -> Result<(), String> {
         let url = format!("{domain}/{key}");
-        let response = match ureq::get(&url)
-            .timeout(Duration::from_secs(180))
-            .set("User-Agent", USER_AGENT)
+        let response = match http_agent()
+            .get(&url)
             .set("Referer", "https://ggntw.com/steam")
             .set("Accept", "application/zip,*/*")
             .call()
@@ -462,7 +486,9 @@ impl GgNetworkManager {
             Err(ureq::Error::Status(code, _)) if code >= 400 => {
                 return Err(format!("__mirror__{label} has no file (HTTP {code})"));
             }
-            Err(error) => return Err(format!("GGNetwork file download failed: {error}")),
+            Err(error) => {
+                return Err(format!("__mirror__{label} failed ({error})"));
+            }
         };
         let content_type = response
             .header("Content-Type")
@@ -474,11 +500,16 @@ impl GgNetworkManager {
             ));
         }
 
+        let content_length = response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&len| len > 0);
+
         let mut reader = response.into_reader();
         let mut file = File::create(tmp_zip)
             .map_err(|error| format!("Could not create the download file: {error}"))?;
         let mut total = 0u64;
-        let mut buffer = vec![0u8; 1 << 20];
+        let mut buffer = vec![0u8; 256 * 1024];
         let started = Instant::now();
         let mut last_update = Instant::now();
 
@@ -492,18 +523,22 @@ impl GgNetworkManager {
                 Ok(read) => read,
                 Err(error) => {
                     let _ = fs::remove_file(tmp_zip);
-                    return Err(format!("GGNetwork download failed: {error}"));
+                    return Err(format!("__mirror__{label} stream interrupted ({error})"));
                 }
             };
             file.write_all(&buffer[..read])
                 .map_err(|error| format!("Could not write the download: {error}"))?;
             total += read as u64;
 
-            if last_update.elapsed() >= Duration::from_secs(1) {
+            if last_update.elapsed() >= Duration::from_millis(500) {
                 last_update = Instant::now();
                 let elapsed = started.elapsed().as_secs_f64().max(0.1);
                 let rate = human_bytes((total as f64 / elapsed) as u64);
-                let progress = if !size.is_empty() {
+                let fraction =
+                    content_length.map(|len| (total as f32 / len as f32).clamp(0.0, 1.0));
+                let progress_text = if let Some(len) = content_length {
+                    format!("{} / {}", human_bytes(total), human_bytes(len))
+                } else if !size.is_empty() {
                     format!("{} / {}", human_bytes(total), size)
                 } else {
                     human_bytes(total)
@@ -511,8 +546,8 @@ impl GgNetworkManager {
                 self.events.status(
                     item.id,
                     "downloading",
-                    format!("GGNetwork ({label}) ... {progress} ({rate}/s)"),
-                    None,
+                    format!("GGNetwork ({label}): {progress_text} ({rate}/s)"),
+                    fraction,
                 );
             }
         }
@@ -525,10 +560,9 @@ impl GgNetworkManager {
     }
 
     fn post_json(&self, url: &str, payload: &Value) -> Result<Value, String> {
-        let response = ureq::post(url)
-            .timeout(Duration::from_secs(60))
+        let response = http_agent()
+            .post(url)
             .set("Content-Type", "application/json")
-            .set("User-Agent", USER_AGENT)
             .set("Origin", "https://ggntw.com")
             .set("Referer", "https://ggntw.com/steam")
             .send_json(payload.clone())
@@ -585,23 +619,24 @@ fn extract_key(url: &str) -> String {
     path.trim_matches('/').trim_end_matches(".html").to_string()
 }
 
-fn ping_domain(domain: &str) -> Option<f64> {
+fn ping_domain(domain: &str, cancel: &AtomicBool) -> Option<f64> {
     let mut best: Option<f64> = None;
-    for _ in 0..3 {
+    for attempt in 0..2 {
+        if cancel.load(Ordering::SeqCst) {
+            return best;
+        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis())
             .unwrap_or(0);
         let url = format!("{domain}/ping.bin?{stamp}");
         let started = Instant::now();
-        if let Ok(response) = ureq::get(&url)
-            .timeout(Duration::from_secs(4))
-            .set("User-Agent", USER_AGENT)
-            .call()
-        {
+        if let Ok(response) = ping_agent().get(&url).call() {
             let _ = response.into_reader().take(32).read_to_end(&mut Vec::new());
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             best = Some(best.map_or(elapsed, |current| current.min(elapsed)));
+        } else if attempt == 0 {
+            return None;
         }
     }
     best
@@ -642,14 +677,4 @@ fn extract_zip(path: &Path, target: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-fn copy_directory(source: &Path, dest: &Path) -> Result<(), String> {
-    recursive_copy(source, dest).map_err(|error| error.to_string())?;
-    if dir_has_files(dest) {
-        Ok(())
-    } else {
-        Err("No files were extracted".to_string())
-    }
 }

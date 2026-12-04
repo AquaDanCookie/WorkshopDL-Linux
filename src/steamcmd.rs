@@ -106,6 +106,7 @@ struct Session {
     stdin: ChildStdin,
     rx: Receiver<SessionEvent>,
     reader: Option<thread::JoinHandle<()>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
     alive: bool,
 }
 
@@ -142,25 +143,29 @@ impl SteamCmdManager {
     pub fn ensure_installed(&self, cancel: &AtomicBool) -> bool {
         if self.launcher().is_some() {
             self.events
-                .log("Using existing steamcmd installation.".to_string());
+                .log("Using existing SteamCMD installation.".to_string());
             return true;
         }
 
         self.events
-            .log("SteamCMD missing -- downloading the installer ...".to_string());
+            .log("SteamCMD not found, downloading installer...".to_string());
         if let Err(error) = fs::create_dir_all(&self.base) {
             self.events
-                .log(format!("Could not create steamcmd folder: {error}"));
+                .log(format!("Could not create SteamCMD folder: {error}"));
             return false;
         }
         let url = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz";
         let tar_path = self.base.join("steamcmd_linux.tar.gz");
 
-        let response = match ureq::get(url).call() {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(30))
+            .build();
+        let response = match agent.get(url).call() {
             Ok(response) => response,
             Err(error) => {
                 self.events
-                    .log(format!("Failed to download steamcmd: {error}"));
+                    .log(format!("Failed to download SteamCMD: {error}"));
                 return false;
             }
         };
@@ -173,8 +178,9 @@ impl SteamCmdManager {
                 return false;
             }
         };
-        let mut buffer = vec![0u8; 1 << 20];
+        let mut buffer = vec![0u8; 256 * 1024];
         let mut total = 0u64;
+        let mut next_log_at = 4 << 20;
         loop {
             if cancel.load(Ordering::SeqCst) {
                 self.events.log("Installation cancelled.".to_string());
@@ -186,19 +192,22 @@ impl SteamCmdManager {
                 Ok(read) => read,
                 Err(error) => {
                     self.events
-                        .log(format!("Failed to download steamcmd: {error}"));
+                        .log(format!("Failed to download SteamCMD: {error}"));
+                    let _ = fs::remove_file(&tar_path);
                     return false;
                 }
             };
             if file.write_all(&buffer[..read]).is_err() {
                 self.events
-                    .log("Failed to write the steamcmd installer.".to_string());
+                    .log("Failed to write the SteamCMD installer.".to_string());
+                let _ = fs::remove_file(&tar_path);
                 return false;
             }
             total += read as u64;
-            if total % (8 << 20) < read as u64 {
+            if total >= next_log_at {
+                next_log_at += 4 << 20;
                 self.events.log(format!(
-                    "Downloading steamcmd ... {}",
+                    "Downloading SteamCMD... {}",
                     crate::util::human_bytes(total)
                 ));
             }
@@ -215,7 +224,7 @@ impl SteamCmdManager {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 self.events.log(format!(
-                    "Could not unpack steamcmd (tar exited with {status})."
+                    "Could not unpack SteamCMD (tar exited with {status})."
                 ));
                 return false;
             }
@@ -227,11 +236,11 @@ impl SteamCmdManager {
 
         let Some(launcher) = self.launcher() else {
             self.events
-                .log("SteamCMD installer finished but no steamcmd binary was found.".to_string());
+                .log("SteamCMD installer finished but no SteamCMD binary was found.".to_string());
             return false;
         };
         self.events
-            .log("Booting steamcmd for the first-run update ...".to_string());
+            .log("Booting SteamCMD for first-run update...".to_string());
         let mut command = Command::new(launcher);
         command
             .arg("+quit")
@@ -240,14 +249,26 @@ impl SteamCmdManager {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                Ok(())
+            });
+        }
+
         let Ok(mut child) = command.spawn() else {
-            self.events.log("Could not start steamcmd.".to_string());
+            self.events.log("Could not start SteamCMD.".to_string());
             return false;
         };
         let deadline = Instant::now() + Duration::from_secs(240);
         loop {
             if cancel.load(Ordering::SeqCst) {
-                let _ = child.kill();
+                kill_process_group(&mut child);
+                let _ = child.wait();
                 return false;
             }
             match child.try_wait() {
@@ -256,10 +277,10 @@ impl SteamCmdManager {
                     thread::sleep(Duration::from_millis(200));
                 }
                 _ => {
-                    let _ = child.kill();
+                    kill_process_group(&mut child);
                     let _ = child.wait();
                     self.events
-                        .log("steamcmd first-run update timed out.".to_string());
+                        .log("SteamCMD first-run update timed out.".to_string());
                     return false;
                 }
             }
@@ -270,7 +291,7 @@ impl SteamCmdManager {
     fn spawn(&self, args: &[String]) -> Result<Session, String> {
         let launcher = self
             .launcher()
-            .ok_or_else(|| "steamcmd binary missing".to_string())?;
+            .ok_or_else(|| "SteamCMD binary missing".to_string())?;
         let mut command = Command::new(&launcher);
         command
             .args(args)
@@ -278,7 +299,7 @@ impl SteamCmdManager {
             .env("HOME", &self.base)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(target_os = "linux")]
         unsafe {
@@ -292,23 +313,28 @@ impl SteamCmdManager {
 
         let mut child = command
             .spawn()
-            .map_err(|error| format!("Could not start steamcmd: {error}"))?;
+            .map_err(|error| format!("Could not start SteamCMD: {error}"))?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "steamcmd stdin unavailable".to_string())?;
+            .ok_or_else(|| "SteamCMD stdin unavailable".to_string())?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "steamcmd stdout unavailable".to_string())?;
+            .ok_or_else(|| "SteamCMD stdout unavailable".to_string())?;
+        let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::channel();
         let reader = thread::spawn(move || reader_loop(stdout, tx));
+        let stderr_events = self.events.clone();
+        let stderr_reader =
+            stderr.map(|err| thread::spawn(move || stderr_loop(err, stderr_events)));
         Ok(Session {
             child,
             stdin,
             rx,
             reader: Some(reader),
+            stderr_reader,
             alive: true,
         })
     }
@@ -357,7 +383,7 @@ impl SteamCmdManager {
         }
 
         self.events
-            .log("[session] asking for Steam credentials ...".to_string());
+            .log("[session] asking for Steam credentials...".to_string());
         let Some((user, password)) = self.bridge.ask_login(&username, cancel) else {
             return Err("Login cancelled".to_string());
         };
@@ -421,10 +447,8 @@ impl SteamCmdManager {
         while let Ok(event) = session.rx.try_recv() {
             match event {
                 SessionEvent::Line(line) => self.events.log(line),
-                SessionEvent::Tail(line) => {
-                    if !line.trim().is_empty() {
-                        self.events.log(line);
-                    }
+                SessionEvent::Tail(line) if !line.trim().is_empty() => {
+                    self.events.log(line);
                 }
                 _ => {}
             }
@@ -480,11 +504,11 @@ impl SteamCmdManager {
                             || lower.contains("http");
                         let detail = if lower.contains("access denied") {
                             format!(
-                                "{line} -- Steam refused access. Log in with an account that owns the game, \
-                                 or try the GGNetwork provider."
+                                "{line}. Steam refused access. Sign in with an account that owns the game, \
+                                 or switch to GGNetwork."
                             )
                         } else if lower.contains("no subscription") {
-                            format!("{line} -- this account does not own the required game.")
+                            format!("{line}. This account does not own the required game.")
                         } else {
                             line.clone()
                         };
@@ -496,7 +520,7 @@ impl SteamCmdManager {
                         self.events.status(
                             item.id,
                             "downloading",
-                            "SteamCMD is downloading the item ...".to_string(),
+                            "SteamCMD is downloading the item...".to_string(),
                             None,
                         );
                     }
@@ -506,7 +530,7 @@ impl SteamCmdManager {
                             self.events.status(
                                 item.id,
                                 "downloading",
-                                format!("Downloading ... {percent:.0}%"),
+                                format!("Downloading {percent:.0}%"),
                                 Some((percent / 100.0).clamp(0.0, 1.0)),
                             );
                         }
@@ -514,7 +538,7 @@ impl SteamCmdManager {
                         self.events.status(
                             item.id,
                             "downloading",
-                            format!("Downloading ... {}", &caps[1]),
+                            format!("Downloading ({})...", &caps[1]),
                             None,
                         );
                     }
@@ -532,7 +556,7 @@ impl SteamCmdManager {
                 Ok(SessionEvent::Prompt) => {
                     if seen_downloading {
                         return Outcome::Failed {
-                            detail: "steamcmd returned to its prompt without reporting a download result."
+                            detail: "SteamCMD returned to its prompt without reporting a download result."
                                 .to_string(),
                             retryable: true,
                         };
@@ -543,7 +567,7 @@ impl SteamCmdManager {
                         continue;
                     }
                     return Outcome::Failed {
-                        detail: "steamcmd did not start the download (returned to its prompt)."
+                        detail: "SteamCMD did not start the download (returned to its prompt)."
                             .to_string(),
                         retryable: true,
                     };
@@ -569,14 +593,14 @@ impl SteamCmdManager {
                 self.events.status(
                     item.id,
                     "downloading",
-                    format!("SteamCMD is still working (no output for {idle}s) ..."),
+                    format!("SteamCMD is still working (no output for {idle}s)..."),
                     None,
                 );
             }
 
             if last_activity.elapsed() >= COMMAND_IDLE_TIMEOUT {
                 self.events.log(format!(
-                    "[steamcmd] no output for {} minutes -- restarting the session",
+                    "[steamcmd] no output for {} minutes, restarting session",
                     COMMAND_IDLE_TIMEOUT.as_secs() / 60
                 ));
                 session.hard_stop();
@@ -673,7 +697,7 @@ impl SteamCmdManager {
                     item.id,
                     "downloading",
                     format!(
-                        "Downloading {} (app {}) via SteamCMD ...",
+                        "Downloading {} (App {}) via SteamCMD...",
                         item.label(),
                         item.appid
                     ),
@@ -686,7 +710,7 @@ impl SteamCmdManager {
                         self.events.status(
                             item.id,
                             "verifying",
-                            "Downloaded; moving the item to the output folder ...".to_string(),
+                            "Moving downloaded item to output folder...".to_string(),
                             Some(1.0),
                         );
                         let source = self.resolve_source(
@@ -769,15 +793,15 @@ impl SteamCmdManager {
                     }
                     Outcome::SessionLost => {
                         self.events
-                            .log("[session] steamcmd exited during the download".to_string());
+                            .log("[session] SteamCMD exited during the download".to_string());
                         self.teardown_session(&mut session);
                         if attempts < 2 && !cancel.load(Ordering::SeqCst) {
                             self.events.log(
-                                "[session] restarting steamcmd and retrying the item".to_string(),
+                                "[session] restarting SteamCMD and retrying the item".to_string(),
                             );
                             continue;
                         }
-                        let detail = "steamcmd exited unexpectedly".to_string();
+                        let detail = "SteamCMD exited unexpectedly".to_string();
                         self.events.status(item.id, "failed", detail.clone(), None);
                         results.push(ItemResult {
                             id: item.id,
@@ -793,7 +817,7 @@ impl SteamCmdManager {
                         }
                         if retryable && attempts < 2 && !cancel.load(Ordering::SeqCst) {
                             self.events.log(format!(
-                                "[steamcmd] {detail} -- restarting steamcmd and retrying once"
+                                "[steamcmd] {detail}; restarting SteamCMD and retrying once"
                             ));
                             self.teardown_session(&mut session);
                             continue;
@@ -826,38 +850,6 @@ impl SteamCmdManager {
         detail: &str,
         results: &mut Vec<ItemResult>,
     ) -> bool {
-        if output_dir
-            .join(item.appid.to_string())
-            .join(item.fileid.to_string())
-            .is_dir()
-            && dir_has_files(
-                &output_dir
-                    .join(item.appid.to_string())
-                    .join(item.fileid.to_string()),
-            )
-        {
-            let dest = output_dir
-                .join(item.appid.to_string())
-                .join(item.fileid.to_string());
-            self.events.log(format!(
-                "[item] steamcmd reported a failure, but the item is present at {}",
-                dest.display()
-            ));
-            self.events.status(
-                item.id,
-                "done",
-                format!("Saved at {}", dest.display()),
-                Some(1.0),
-            );
-            results.push(ItemResult {
-                id: item.id,
-                fileid: item.fileid,
-                status: "done".to_string(),
-                detail: format!("Saved at {}", dest.display()),
-            });
-            return true;
-        }
-
         let Some(source) = self.find_source_dir(item.appid, item.fileid) else {
             let _ = detail;
             return false;
@@ -868,7 +860,7 @@ impl SteamCmdManager {
         match self.move_output(item.appid, item.fileid, output_dir, Some(&source)) {
             Ok(dest) => {
                 self.events.log(format!(
-                    "[item] steamcmd did not report success, but files exist -- moved them to {}",
+                    "[item] SteamCMD did not report success, but files were found and moved to {}",
                     dest.display()
                 ));
                 self.events.status(
@@ -963,12 +955,12 @@ impl SteamCmdManager {
         source: Option<&Path>,
     ) -> Result<PathBuf, String> {
         let dest = output_dir.join(appid.to_string()).join(fileid.to_string());
-        if dest.is_dir() && dir_has_files(&dest) {
-            return Ok(dest);
-        }
         let Some(source) = source else {
+            if dest.is_dir() && dir_has_files(&dest) {
+                return Ok(dest);
+            }
             return Err(format!(
-                "steamcmd reported success, but no downloaded folder was found for {fileid}"
+                "SteamCMD reported success, but no downloaded folder was found for {fileid}"
             ));
         };
         if source == dest {
@@ -1176,6 +1168,9 @@ impl Session {
         if let Some(reader) = self.reader.take() {
             join_with_timeout(reader, Duration::from_secs(2));
         }
+        if let Some(stderr_reader) = self.stderr_reader.take() {
+            join_with_timeout(stderr_reader, Duration::from_secs(1));
+        }
     }
 }
 
@@ -1185,7 +1180,20 @@ impl Drop for Session {
     }
 }
 
+fn stderr_loop(stderr: std::process::ChildStderr, events: Arc<dyn Events>) {
+    use std::io::{BufRead, BufReader};
+    let reader = BufReader::new(stderr);
+    for line in reader.lines().map_while(Result::ok) {
+        let stripped = strip_ansi(&line);
+        let trimmed = stripped.trim();
+        if !trimmed.is_empty() {
+            events.log(format!("[steamcmd:err] {trimmed}"));
+        }
+    }
+}
+
 fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) {
+    let mut raw_pending: Vec<u8> = Vec::new();
     let mut buffer = String::new();
     let mut last_tail = String::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -1196,7 +1204,8 @@ fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) 
             Ok(read) => read,
             Err(_) => break,
         };
-        buffer.push_str(&String::from_utf8_lossy(&chunk[..read]));
+        raw_pending.extend_from_slice(&chunk[..read]);
+        decode_utf8_prefix(&mut raw_pending, &mut buffer);
 
         loop {
             let split = buffer
@@ -1208,12 +1217,12 @@ fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) 
             };
             let mut line: String = buffer.drain(..=index).collect();
             line.pop();
-            let line = strip_ansi(&line);
-            let line = line.trim();
-            if line.is_empty() {
+            let stripped = strip_ansi(&line);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            emit_line(line, &tx);
+            emit_line(trimmed, &tx);
         }
 
         let tail = strip_ansi(&buffer);
@@ -1232,6 +1241,9 @@ fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) 
         }
     }
 
+    if !raw_pending.is_empty() {
+        buffer.push_str(&String::from_utf8_lossy(&raw_pending));
+    }
     let tail = strip_ansi(&buffer);
     let tail = tail.trim();
     if !tail.is_empty() {
@@ -1246,6 +1258,31 @@ fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) 
         }
     }
     let _ = tx.send(SessionEvent::Eof);
+}
+
+fn decode_utf8_prefix(raw: &mut Vec<u8>, out: &mut String) {
+    loop {
+        match std::str::from_utf8(raw) {
+            Ok(valid) => {
+                out.push_str(valid);
+                raw.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(std::str::from_utf8(&raw[..valid_up_to]).unwrap_or_default());
+                }
+                if let Some(invalid_len) = error.error_len() {
+                    out.push('\u{fffd}');
+                    raw.drain(..valid_up_to + invalid_len);
+                } else {
+                    raw.drain(..valid_up_to);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn kill_process_group(child: &mut Child) {
@@ -1333,6 +1370,7 @@ mod tests {
                 stdin,
                 rx,
                 reader: None,
+                stderr_reader: None,
                 alive: true,
             },
             tx,
@@ -1385,6 +1423,47 @@ mod tests {
         session
             .wait_for_prompt(&test_manager(), &AtomicBool::new(false))
             .unwrap();
+    }
+
+    #[test]
+    fn decode_utf8_prefix_handles_split_multibyte_chars() {
+        let text = "下载完成 ✓";
+        let bytes = text.as_bytes();
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        for &byte in bytes {
+            pending.push(byte);
+            decode_utf8_prefix(&mut pending, &mut out);
+        }
+        assert!(pending.is_empty());
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn move_output_replaces_existing_files_on_redownload() {
+        let root =
+            std::env::temp_dir().join(format!("workshopdl-move-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let base = root.join("steamcmd");
+        let output = root.join("downloads");
+        let existing_dest = output.join("4000/123456");
+        fs::create_dir_all(&existing_dest).unwrap();
+        fs::write(existing_dest.join("mod.txt"), b"old version").unwrap();
+
+        let fresh_src = base.join("Steam/steamapps/workshop/content/4000/123456");
+        fs::create_dir_all(&fresh_src).unwrap();
+        fs::write(fresh_src.join("mod.txt"), b"new version").unwrap();
+
+        let manager = SteamCmdManager::new(base, Arc::new(TestEvents), Arc::new(TestBridge));
+        let dest = manager
+            .move_output(4000, 123456, &output, Some(&fresh_src))
+            .unwrap();
+        assert_eq!(dest, existing_dest);
+        assert_eq!(
+            fs::read_to_string(dest.join("mod.txt")).unwrap(),
+            "new version"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

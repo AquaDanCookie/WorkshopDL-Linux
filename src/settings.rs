@@ -22,8 +22,8 @@ impl Default for Settings {
             username: String::new(),
             anonymous: true,
             auto_open: true,
-            window_width: 1073,
-            window_height: 760,
+            window_width: 1060,
+            window_height: 740,
             provider: "steamcmd".to_string(),
         }
     }
@@ -45,11 +45,11 @@ impl Settings {
                 .to_string_lossy()
                 .into_owned();
         }
-        if settings.window_width < 800 {
-            settings.window_width = 1000;
+        if settings.window_width < 880 {
+            settings.window_width = 1060;
         }
-        if settings.window_height < 560 {
-            settings.window_height = 720;
+        if settings.window_height < 600 {
+            settings.window_height = 740;
         }
         if settings.provider != "ggntw" {
             settings.provider = "steamcmd".to_string();

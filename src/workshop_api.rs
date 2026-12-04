@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,59 +13,90 @@ const API_BASE: &str = "https://api.steampowered.com";
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const SHAREDFILE_RE: &str = r"(?i)sharedfiles/filedetails(?:/)?\??[^\s]*?\bid=(\d+)";
-const WORKSHOP_FILE_RE: &str = r"(?i)steamcommunity\.com/workshop/filedetails/\?id=(\d+)";
-const APP_WORKSHOP_RE: &str = r"(?i)steamcommunity\.com/app/(\d+)(?:/.*)?/workshop/?";
-const BARE_ID_RE: &str = r"^\s*(\d{6,18})\s*$";
-
-fn regex(pattern: &'static str) -> &'static Regex {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static Regex>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().unwrap();
-    if let Some(existing) = map.get(pattern) {
-        return existing;
-    }
-    let compiled: &'static Regex = Box::leak(Box::new(Regex::new(pattern).unwrap()));
-    map.insert(pattern, compiled);
-    compiled
+fn sharedfile_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)sharedfiles/filedetails(?:/)?\??[^\s]*?\bid=(\d+)").unwrap())
 }
 
-/// Return the workshop file id in arbitrary text, if there is one.
-pub fn extract_workshop_id(text: &str) -> Option<u64> {
+fn workshop_file_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)steamcommunity\.com/workshop/filedetails/\?id=(\d+)").unwrap()
+    })
+}
+
+fn app_workshop_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)steamcommunity\.com/app/(\d+)(?:/.*)?/workshop/?").unwrap())
+}
+
+fn appid_param_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:appid|appId)=(\d+)").unwrap())
+}
+
+fn bare_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*(\d{6,18})\s*$").unwrap())
+}
+
+/// Return the workshop file ID only when the text is a Steam Workshop URL.
+pub fn extract_workshop_url_id(text: &str) -> Option<u64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    if let Some(caps) = regex(SHAREDFILE_RE).captures(text) {
+    if let Some(caps) = sharedfile_re().captures(text) {
         return caps.get(1)?.as_str().parse().ok();
     }
-    if let Some(caps) = regex(WORKSHOP_FILE_RE).captures(text) {
+    if let Some(caps) = workshop_file_re().captures(text) {
         return caps.get(1)?.as_str().parse().ok();
     }
-    if text.contains("/app/") || text.contains("appid=") {
+    None
+}
+
+/// Return the workshop file ID in a URL or bare number.
+pub fn extract_workshop_id(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(id) = extract_workshop_url_id(text) {
+        return Some(id);
+    }
+    if text.is_empty() || text.contains("/app/") || text.contains("appid=") {
         return None;
     }
-    regex(BARE_ID_RE)
+    bare_id_re()
         .captures(text)
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse().ok())
 }
 
-/// Return an app id from a URL or a bare number.
-pub fn extract_app_id(text: &str) -> Option<u64> {
+/// Return an app ID only when the text is a Steam Community URL.
+pub fn extract_app_url_id(text: &str) -> Option<u64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    if let Some(caps) = regex(APP_WORKSHOP_RE).captures(text) {
+    if let Some(caps) = app_workshop_re().captures(text) {
         return caps.get(1)?.as_str().parse().ok();
     }
     if text.contains("steamcommunity.com") {
-        if let Some(caps) = regex(r"(?i)(?:appid|appId)=(\d+)").captures(text) {
+        if let Some(caps) = appid_param_re().captures(text) {
             return caps.get(1)?.as_str().parse().ok();
         }
     }
-    regex(BARE_ID_RE)
+    None
+}
+
+/// Return an app ID from a URL or a bare number.
+pub fn extract_app_id(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(id) = extract_app_url_id(text) {
+        return Some(id);
+    }
+    if text.is_empty() {
+        return None;
+    }
+    bare_id_re()
         .captures(text)
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse().ok())
@@ -175,12 +207,15 @@ pub fn get_collection_details(fileid: u64) -> CollectionInfo {
         ("format".to_string(), "json".to_string()),
     ];
     let url = format!("{API_BASE}/ISteamRemoteStorage/GetCollectionDetails/v1/");
-    let Ok(payload) = post_form(&url, &fields) else {
-        return CollectionInfo {
-            is_collection: false,
-            children: Vec::new(),
-            error: Some("Could not reach the Steam API".to_string()),
-        };
+    let payload = match post_form(&url, &fields) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return CollectionInfo {
+                is_collection: false,
+                children: Vec::new(),
+                error: Some(error),
+            };
+        }
     };
     let Some(collections) = payload
         .get("response")
@@ -264,8 +299,8 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     for (offset, byte) in bytes.iter().enumerate().skip(start) {
         match (*byte, quote) {
             (b'"', None) | (b'\'', None) => quote = Some(*byte),
-            (b'"', Some(current)) if current == b'"' => quote = None,
-            (b'\'', Some(current)) if current == b'\'' => quote = None,
+            (b'"', Some(b'"')) => quote = None,
+            (b'\'', Some(b'\'')) => quote = None,
             (b'>', None) => return Some(offset),
             _ => {}
         }
@@ -478,8 +513,6 @@ pub fn parse_item_description(page: &str) -> String {
     find_meta_description(page).unwrap_or_default()
 }
 
-use std::process::Command;
-
 fn fetch_page(fileid: u64, timeout_secs: u64) -> String {
     let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={fileid}&l=english");
     // Steam's edge serves rustls/ureq requests a 429 while curl succeeds, so use
@@ -609,9 +642,21 @@ mod tests {
             Some(123456)
         );
         assert_eq!(extract_workshop_id("2858447110"), Some(2858447110));
+        assert_eq!(extract_workshop_url_id("2858447110"), None);
+        assert_eq!(
+            extract_workshop_url_id(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id=2858447110"
+            ),
+            Some(2858447110)
+        );
         assert_eq!(extract_workshop_id("hello"), None);
         assert_eq!(
             extract_app_id("https://steamcommunity.com/app/431960/workshop/"),
+            Some(431960)
+        );
+        assert_eq!(extract_app_url_id("431960"), None);
+        assert_eq!(
+            extract_app_url_id("https://steamcommunity.com/app/431960/workshop/"),
             Some(431960)
         );
     }
