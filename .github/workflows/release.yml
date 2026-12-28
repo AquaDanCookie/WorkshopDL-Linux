@@ -72,6 +72,8 @@ jobs:
           HOME="$PWD" timeout 15 xvfb-run -a ../workshopdl-linux || code=$?
           # 124 means the window was still open when the time was up.
           test "$code" -eq 124
+          # The menu entry holds the data folder that the program picked.
+          grep -F "Path=\"$test_dir/Project\"" .local/share/applications/workshopdl-linux.desktop
 
       - name: Start the packaged Windows program
         if: matrix.platform == 'windows'

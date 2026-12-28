@@ -3087,6 +3087,8 @@ impl eframe::App for WorkshopApp {
 }
 
 fn setup_style(ctx: &egui::Context) {
+    // Windows reports its light theme, which would replace the style set below.
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
