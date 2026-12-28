@@ -1708,6 +1708,26 @@ mod tests {
         assert!(auth_fail_re().is_match(&result.detail), "{result:?}");
     }
 
+    /// Shows whether SteamCMD itself still needs `ascii_steamcmd_dir`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts SteamCMD and contacts Steam"]
+    fn live_non_english_folder() {
+        let Some(dir) = std::env::var_os("WORKSHOPDL_TEST_DIR") else {
+            return;
+        };
+        let base = PathBuf::from(dir).join("donn\u{e9}es \u{5de5}\u{574a}");
+        let manager = SteamCmdManager::new(base, Arc::new(TestEvents), Arc::new(TestBridge));
+        let auth = Auth {
+            anonymous: true,
+            username: String::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let ready = manager.ensure_installed(&cancel);
+        let session = manager.acquire_session(&auth, &cancel).map(drop);
+        eprintln!("installed: {ready}, session: {session:?}");
+    }
+
     #[test]
     #[ignore = "starts SteamCMD and contacts Steam"]
     fn live_login_falls_back_when_no_cached_credentials() {

@@ -111,8 +111,11 @@ jobs:
           run live_login_falls_back
           run live_descriptions
           run resolves_live_item
+          run live_non_english_folder
           export WORKSHOPDL_TEST_DIR="$RUNNER_TEMP\\données 工坊"
           run downloads_public_item
+          # A user name with such characters leaves only ProgramData.
+          LOCALAPPDATA="$RUNNER_TEMP\\données" run downloads_public_item
           exit $code
 
   publish:
