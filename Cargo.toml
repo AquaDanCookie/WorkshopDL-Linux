@@ -1,23 +1,50 @@
 [package]
 name = "workshopdl-linux"
-version = "2.0.2"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Steam Workshop downloader"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts"] }
 egui = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", features = ["json"] }
 regex = "1"
+rfd = { version = "0.15", default-features = false }
+arboard = "3.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11"] }
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 arboard = { version = "3.6", features = ["wayland-data-control"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
 libc = "0.2"
+
+# Direct3D 12 comes with Windows, including a software renderer. OpenGL 2 needs a GPU driver.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 2

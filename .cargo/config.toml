@@ -1,0 +1,3 @@
+# Links the Visual C++ runtime in, so Windows users do not have to install it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -555,7 +555,13 @@ fn fetch_page(fileid: u64, timeout_secs: u64) -> String {
 }
 
 fn fetch_page_curl(url: &str, timeout_secs: u64) -> Option<String> {
-    let output = Command::new("curl")
+    let curl = if cfg!(windows) {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!(r"{system}\System32\curl.exe")
+    } else {
+        "curl".to_string()
+    };
+    let output = crate::util::hide_console(&mut Command::new(curl))
         .args([
             "-sSL",
             "--compressed",

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::jobs::{DownloadItem, Events, ItemResult, RunResult};
-use crate::util::{human_bytes, move_path};
+use crate::util::{extract_zip, human_bytes, move_path};
 
 const API_REQUEST: &str = "https://api.ggntw.com/steam.request";
 const API_UPDATE: &str = "https://api.ggntw.com/steam.update";
@@ -24,7 +24,10 @@ const SERVERS: [(&str, &str); 3] = [
     ("Hong Kong", "https://hk-cdn.ggntw.com"),
 ];
 
+#[cfg(not(windows))]
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) WorkshopDL-Linux/2.0";
+#[cfg(windows)]
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WorkshopDL/2.1";
 
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -640,41 +643,4 @@ fn ping_domain(domain: &str, cancel: &AtomicBool) -> Option<f64> {
         }
     }
     best
-}
-
-fn extract_zip(path: &Path, target: &Path) -> Result<(), String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
-    let target = target
-        .canonicalize()
-        .map_err(|error| format!("Could not resolve extraction folder: {error}"))?;
-
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-        if entry.is_symlink() {
-            continue;
-        }
-        let Some(relative) = entry.enclosed_name() else {
-            return Err(format!("Unsafe path in archive: {:?}", entry.name()));
-        };
-        let destination = target.join(relative);
-        if !destination.starts_with(&target) {
-            return Err(format!("Unsafe path in archive: {:?}", entry.name()));
-        }
-        if entry.is_dir() {
-            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
-            continue;
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let mut output = File::create(&destination).map_err(|error| error.to_string())?;
-        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&destination, fs::Permissions::from_mode(mode));
-        }
-    }
-    Ok(())
 }

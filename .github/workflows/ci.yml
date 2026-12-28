@@ -10,16 +10,18 @@ permissions:
 
 jobs:
   rust:
-    name: Rust
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: '.'
+    name: Rust on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev libgl1-mesa-dev libegl1-mesa-dev
@@ -41,3 +43,23 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Take a picture of the Windows window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process target/release/workshopdl-linux.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "The program ended with code $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$PWD/window.png")
+          Stop-Process -Id $app.Id
+
+      - name: Upload the picture
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: window
+          path: window.png

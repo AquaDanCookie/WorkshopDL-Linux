@@ -1,4 +1,6 @@
+#[cfg(not(windows))]
 use std::fs;
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
 use crate::util;
@@ -18,7 +20,8 @@ pub fn icon_data() -> Option<egui::IconData> {
     })
 }
 
-fn data_home() -> PathBuf {
+#[cfg(not(windows))]
+pub fn data_home() -> PathBuf {
     if let Ok(value) = std::env::var("XDG_DATA_HOME") {
         if !value.trim().is_empty() {
             return PathBuf::from(value);
@@ -30,6 +33,7 @@ fn data_home() -> PathBuf {
 
 /// Install a desktop entry + hicolor icon so the app shows the WDL icon in
 /// the taskbar/dock, including on Wayland where windows cannot carry icons.
+#[cfg(not(windows))]
 pub fn install_integration(project: &Path) {
     let data = data_home();
     let apps_dir = data.join("applications");
@@ -81,6 +85,7 @@ pub fn install_integration(project: &Path) {
     }
 }
 
+#[cfg(not(windows))]
 fn quote_exec(path: &Path) -> String {
     let mut value = path.to_string_lossy().replace('\\', "\\\\");
     value = value.replace('"', "\\\"");

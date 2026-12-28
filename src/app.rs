@@ -1228,7 +1228,7 @@ impl WorkshopApp {
                 let result = if provider == "ggntw" {
                     GgNetworkManager::new(events).run_queue(&items, &output, &stop)
                 } else {
-                    SteamCmdManager::new(project.join("steamcmd"), events, bridge)
+                    SteamCmdManager::new(util::steamcmd_dir(&project), events, bridge)
                         .run_queue(&items, &auth, &output, &stop)
                 };
                 let _ = tx.send(AppEvent::Finished { kind, result });
@@ -1601,7 +1601,7 @@ impl WorkshopApp {
 
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
-        let steamcmd = self.project.join("steamcmd");
+        let steamcmd = util::steamcmd_dir(&self.project);
         let password = password.to_string();
         let cancel = self.login_cancel.clone();
         let spawned = thread::Builder::new()
@@ -3073,7 +3073,14 @@ impl eframe::App for WorkshopApp {
         BG.to_normalized_gamma_f32()
     }
 
+    #[cfg(not(windows))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_all();
+        self.save_settings();
+    }
+
+    #[cfg(windows)]
+    fn on_exit(&mut self) {
         self.cancel_all();
         self.save_settings();
     }
@@ -3127,8 +3134,9 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+/// Groups of font files. The first file that exists in each group is loaded.
+#[cfg(not(windows))]
+fn cjk_fonts() -> Vec<Vec<PathBuf>> {
     let candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -3136,20 +3144,42 @@ fn setup_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
         "/usr/share/fonts/truetype/unifont/unifont.ttf",
     ];
-    for path in candidates {
-        let Ok(bytes) = fs::read(path) else {
+    vec![candidates.map(PathBuf::from).to_vec()]
+}
+
+/// Windows has no single font for Chinese, Japanese and Korean.
+#[cfg(windows)]
+fn cjk_fonts() -> Vec<Vec<PathBuf>> {
+    let fonts = crate::windows::fonts_dir();
+    vec![
+        [
+            "msyh.ttc",
+            "msjh.ttc",
+            "simsun.ttc",
+            "YuGothM.ttc",
+            "msgothic.ttc",
+        ]
+        .map(|name| fonts.join(name))
+        .to_vec(),
+        vec![fonts.join("malgun.ttf")],
+    ]
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    for (index, candidates) in cjk_fonts().into_iter().enumerate() {
+        let Some(bytes) = candidates.iter().find_map(|path| fs::read(path).ok()) else {
             continue;
         };
-        fonts.font_data.insert(
-            "system-cjk".to_string(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
+        let name = format!("system-cjk-{index}");
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(list) = fonts.families.get_mut(&family) {
-                list.push("system-cjk".to_string());
+                list.push(name.clone());
             }
         }
-        break;
     }
     ctx.set_fonts(fonts);
 }
@@ -3807,24 +3837,23 @@ fn value_u64(value: &Value) -> Option<u64> {
 }
 
 fn staged_item_on_disk(project: &Path, appid: u64, fileid: u64) -> Option<PathBuf> {
+    let steamcmd = util::steamcmd_dir(project);
     let mut candidates = vec![
-        project
-            .join("steamcmd")
+        steamcmd
             .join("Steam")
             .join("steamapps")
             .join("workshop")
             .join("content")
             .join(appid.to_string())
             .join(fileid.to_string()),
-        project
-            .join("steamcmd")
+        steamcmd
             .join("steamapps")
             .join("workshop")
             .join("content")
             .join(appid.to_string())
             .join(fileid.to_string()),
     ];
-    if let Ok(entries) = fs::read_dir(project.join("steamcmd")) {
+    if let Ok(entries) = fs::read_dir(&steamcmd) {
         for entry in entries.flatten() {
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 candidates.push(

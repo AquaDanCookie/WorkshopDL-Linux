@@ -3,56 +3,154 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build and publish release
-    runs-on: ubuntu-latest
+  build:
+    name: Build for ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # An older glibc lets the binary start on older distributions.
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: windows
+            os: windows-latest
     defaults:
       run:
-        working-directory: '.'
+        shell: bash
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install system dependencies
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev libgl1-mesa-dev libegl1-mesa-dev
+          sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri xvfb
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build
+        run: cargo build --release --locked
 
-      - name: Package release
+      - name: Package
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          mkdir -p dist release
-          jq_filter=".packages[].targets[] | select(.kind[] == \"bin\") | .name"
-          mapfile -t bins < <(cargo metadata --no-deps --format-version 1 | jq -r "$jq_filter")
-          if [ ${#bins[@]} -eq 0 ]; then
-            echo "No binary targets found." >&2
+          name="WorkshopDL-Linux-${GITHUB_REF_NAME//\//-}-x86_64-${PLATFORM}"
+          mkdir -p "release/${name}/Project/sounds"
+          cp README.md LICENSE CHANGELOG.md "release/${name}/"
+          # The program looks for this folder and keeps its data in it.
+          cp Project/sounds/finish.mp3 "release/${name}/Project/sounds/"
+          if [ "$PLATFORM" = windows ]; then
+            cp target/release/workshopdl-linux.exe "release/${name}/workshopdl.exe"
+            cd release
+            7z a "${name}.zip" "${name}"
+          else
+            cp target/release/workshopdl-linux "release/${name}/"
+            cd release
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -r "${name}"
+
+      - name: Start the packaged Linux program
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          test_dir="$RUNNER_TEMP/start"
+          mkdir -p "$test_dir/home"
+          tar -xzf release/*.tar.gz -C "$test_dir" --strip-components=1
+          cd "$test_dir/home"
+          code=0
+          HOME="$PWD" timeout 15 xvfb-run -a ../workshopdl-linux || code=$?
+          # 124 means the window was still open when the time was up.
+          test "$code" -eq 124
+
+      - name: Start the packaged Windows program
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\start here"
+          Expand-Archive (Get-Item release/*.zip) $dir
+          $exe = Get-Item "$dir\*\workshopdl.exe"
+          $app = Start-Process $exe -WorkingDirectory "$env:SystemRoot\System32" -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "The program ended with code $($app.ExitCode)" }
+          $app.Refresh()
+          "Window: $($app.MainWindowTitle)"
+          [void]$app.CloseMainWindow()
+          if (-not $app.WaitForExit(15000)) { throw "The window did not close" }
+          # Settings are saved on exit, which proves that the data folder was found.
+          Get-Content "$($exe.DirectoryName)\Project\config\settings.json"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+      # These contact Steam, so an outage there must not stop a release.
+      - name: Try SteamCMD on Windows
+        if: matrix.platform == 'windows'
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          code=0
+          run() { cargo test --locked "$1" -- --ignored --nocapture --test-threads=1 || code=1; }
+          export WORKSHOPDL_TEST_DIR="$RUNNER_TEMP\\data folder"
+          run downloads_public_item
+          run live_wrong_password_is_reported
+          run live_login_falls_back
+          run live_descriptions
+          run resolves_live_item
+          export WORKSHOPDL_TEST_DIR="$RUNNER_TEMP\\données 工坊"
+          run downloads_public_item
+          exit $code
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Read notes from the changelog
+        run: |
+          set -euo pipefail
+          awk -v head="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 { on = (index($0, head) == 1); next }
+            on
+          ' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "CHANGELOG.md has no notes for ${GITHUB_REF_NAME}" >&2
             exit 1
           fi
-          for bin in "${bins[@]}"; do
-            cp "target/release/${bin}" dist/
-          done
-          for doc in README README.md README.txt LICENSE LICENSE.md COPYING; do
-            if [ -f "$doc" ]; then
-              cp "$doc" dist/
-            fi
-          done
-          tag=$(printf "%s" "$GITHUB_REF_NAME" | tr "/" "-")
-          repo="${GITHUB_REPOSITORY#*/}"
-          tar -C dist -czf "release/${repo}-${tag}-x86_64-linux.tar.gz" .
+          { echo "## What's new"; cat changes.md; } > notes.md
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: './release/*.tar.gz'
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "WorkshopDL ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

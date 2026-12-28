@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -11,11 +12,27 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use crate::jobs::{Auth, Bridge, DownloadItem, Events, ItemResult, LoginResult, RunResult};
-use crate::util::{dir_has_files, move_path, strip_ansi};
+#[cfg(windows)]
+use crate::util::extract_zip;
+#[cfg(not(windows))]
+use crate::util::{decode_utf8_prefix, strip_ansi};
+use crate::util::{dir_has_files, move_path};
+#[cfg(windows)]
+use crate::windows::{spawn_console, Child, ConsoleInput, ConsoleOutput};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HEARTBEAT: Duration = Duration::from_secs(30);
+
+#[cfg(not(windows))]
+const INSTALLER_URL: &str =
+    "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz";
+#[cfg(windows)]
+const INSTALLER_URL: &str = "https://client-update.steamstatic.com/installer/steamcmd.zip";
+
+/// SteamCMD on Windows ends with this code after it has updated itself.
+#[cfg(windows)]
+const EXIT_UPDATED: u32 = 7;
 
 fn guard_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -103,11 +120,22 @@ pub struct SteamCmdManager {
 
 struct Session {
     child: Child,
+    #[cfg(not(windows))]
     stdin: ChildStdin,
+    #[cfg(windows)]
+    stdin: ConsoleInput,
     rx: Receiver<SessionEvent>,
     reader: Option<thread::JoinHandle<()>>,
+    #[cfg(not(windows))]
     stderr_reader: Option<thread::JoinHandle<()>>,
     alive: bool,
+    /// The login this session was started with, for a restart after an update.
+    #[cfg(windows)]
+    args: Vec<String>,
+    #[cfg(windows)]
+    password: Option<String>,
+    #[cfg(windows)]
+    restarts: usize,
 }
 
 enum Outcome {
@@ -126,6 +154,23 @@ impl SteamCmdManager {
         }
     }
 
+    #[cfg(windows)]
+    fn launcher(&self) -> Option<PathBuf> {
+        Some(self.base.join("steamcmd.exe")).filter(|program| program.is_file())
+    }
+
+    /// Valve's download is only a bootstrapper. The rest arrives on its first run.
+    #[cfg(windows)]
+    fn installed(&self) -> bool {
+        self.launcher().is_some() && self.base.join("steamconsole.dll").is_file()
+    }
+
+    #[cfg(not(windows))]
+    fn installed(&self) -> bool {
+        self.launcher().is_some()
+    }
+
+    #[cfg(not(windows))]
     fn launcher(&self) -> Option<PathBuf> {
         let script = self.base.join("steamcmd.sh");
         if script.is_file() {
@@ -141,7 +186,7 @@ impl SteamCmdManager {
     }
 
     pub fn ensure_installed(&self, cancel: &AtomicBool) -> bool {
-        if self.launcher().is_some() {
+        if self.installed() {
             self.events
                 .log("Using existing SteamCMD installation.".to_string());
             return true;
@@ -154,14 +199,17 @@ impl SteamCmdManager {
                 .log(format!("Could not create SteamCMD folder: {error}"));
             return false;
         }
-        let url = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz";
-        let tar_path = self.base.join("steamcmd_linux.tar.gz");
+        let archive_path = self.base.join(if cfg!(windows) {
+            "steamcmd.zip"
+        } else {
+            "steamcmd_linux.tar.gz"
+        });
 
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(20))
             .timeout_read(Duration::from_secs(30))
             .build();
-        let response = match agent.get(url).call() {
+        let response = match agent.get(INSTALLER_URL).call() {
             Ok(response) => response,
             Err(error) => {
                 self.events
@@ -170,7 +218,7 @@ impl SteamCmdManager {
             }
         };
         let mut reader = response.into_reader();
-        let mut file = match fs::File::create(&tar_path) {
+        let mut file = match fs::File::create(&archive_path) {
             Ok(file) => file,
             Err(error) => {
                 self.events
@@ -184,7 +232,7 @@ impl SteamCmdManager {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 self.events.log("Installation cancelled.".to_string());
-                let _ = fs::remove_file(&tar_path);
+                let _ = fs::remove_file(&archive_path);
                 return false;
             }
             let read = match reader.read(&mut buffer) {
@@ -193,14 +241,14 @@ impl SteamCmdManager {
                 Err(error) => {
                     self.events
                         .log(format!("Failed to download SteamCMD: {error}"));
-                    let _ = fs::remove_file(&tar_path);
+                    let _ = fs::remove_file(&archive_path);
                     return false;
                 }
             };
             if file.write_all(&buffer[..read]).is_err() {
                 self.events
                     .log("Failed to write the SteamCMD installer.".to_string());
-                let _ = fs::remove_file(&tar_path);
+                let _ = fs::remove_file(&archive_path);
                 return false;
             }
             total += read as u64;
@@ -213,25 +261,10 @@ impl SteamCmdManager {
             }
         }
 
-        let status = Command::new("tar")
-            .arg("-xzf")
-            .arg(&tar_path)
-            .arg("-C")
-            .arg(&self.base)
-            .status();
-        let _ = fs::remove_file(&tar_path);
-        match status {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                self.events.log(format!(
-                    "Could not unpack SteamCMD (tar exited with {status})."
-                ));
-                return false;
-            }
-            Err(error) => {
-                self.events.log(format!("Could not run tar: {error}"));
-                return false;
-            }
+        drop(file);
+        if let Err(detail) = self.unpack(&archive_path) {
+            self.events.log(detail);
+            return false;
         }
 
         let Some(launcher) = self.launcher() else {
@@ -241,6 +274,93 @@ impl SteamCmdManager {
         };
         self.events
             .log("Booting SteamCMD for first-run update...".to_string());
+        self.first_run(launcher, cancel)
+    }
+
+    #[cfg(windows)]
+    fn unpack(&self, archive_path: &Path) -> Result<(), String> {
+        let unpacked = extract_zip(archive_path, &self.base);
+        let _ = fs::remove_file(archive_path);
+        unpacked.map_err(|error| format!("Could not unpack SteamCMD: {error}"))
+    }
+
+    #[cfg(not(windows))]
+    fn unpack(&self, archive_path: &Path) -> Result<(), String> {
+        let status = Command::new("tar")
+            .arg("-xzf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(&self.base)
+            .status();
+        let _ = fs::remove_file(archive_path);
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "Could not unpack SteamCMD (tar exited with {status})."
+            )),
+            Err(error) => Err(format!("Could not run tar: {error}")),
+        }
+    }
+
+    #[cfg(windows)]
+    fn first_run(&self, launcher: PathBuf, cancel: &AtomicBool) -> bool {
+        let mut last_line = String::new();
+        for _ in 0..4 {
+            let started = spawn_console(&launcher, &["+quit".to_string()], &self.base);
+            let (mut child, _input, output) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    self.events
+                        .log(format!("Could not start SteamCMD: {error}"));
+                    return false;
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            let reader = thread::spawn(move || console_loop(output, tx));
+            let deadline = Instant::now() + Duration::from_secs(240);
+            let code = loop {
+                for event in rx.try_iter() {
+                    if let SessionEvent::Line(line) = event {
+                        last_line = line;
+                    }
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    return false;
+                }
+                match child.try_wait() {
+                    Ok(Some(code)) => break code,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        self.events
+                            .log("SteamCMD first-run update timed out.".to_string());
+                        return false;
+                    }
+                }
+            };
+            join_with_timeout(reader, Duration::from_secs(5));
+            for event in rx.try_iter() {
+                if let SessionEvent::Line(line) = event {
+                    last_line = line;
+                }
+            }
+            if code == 0 && self.installed() {
+                return true;
+            }
+            self.events
+                .log(format!("[steamcmd] ended with code {code}: {last_line}"));
+            if code != EXIT_UPDATED && code != 0 {
+                break;
+            }
+        }
+        self.installed()
+    }
+
+    #[cfg(not(windows))]
+    fn first_run(&self, launcher: PathBuf, cancel: &AtomicBool) -> bool {
         let mut command = Command::new(launcher);
         command
             .arg("+quit")
@@ -288,6 +408,34 @@ impl SteamCmdManager {
         self.launcher().is_some()
     }
 
+    /// Windows shows command lines to other programs, so the password is typed
+    /// into SteamCMD's own prompt there.
+    #[cfg(windows)]
+    fn spawn(&self, args: &[String]) -> Result<Session, String> {
+        let launcher = self
+            .launcher()
+            .ok_or_else(|| "SteamCMD binary missing".to_string())?;
+        let (args, password) = match args {
+            [login, user, password] => (vec![login.clone(), user.clone()], Some(password.clone())),
+            args => (args.to_vec(), None),
+        };
+        let (child, stdin, output) = spawn_console(&launcher, &args, &self.base)
+            .map_err(|error| format!("Could not start SteamCMD: {error}"))?;
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || console_loop(output, tx));
+        Ok(Session {
+            child,
+            stdin,
+            rx,
+            reader: Some(reader),
+            alive: true,
+            args,
+            password,
+            restarts: 0,
+        })
+    }
+
+    #[cfg(not(windows))]
     fn spawn(&self, args: &[String]) -> Result<Session, String> {
         let launcher = self
             .launcher()
@@ -1027,9 +1175,51 @@ impl Session {
         if !self.alive {
             return Err("No active steamcmd session".to_string());
         }
-        writeln!(self.stdin, "{text}")
-            .and_then(|_| self.stdin.flush())
-            .map_err(|error| format!("Could not write to steamcmd: {error}"))
+        #[cfg(not(windows))]
+        let written = writeln!(self.stdin, "{text}").and_then(|_| self.stdin.flush());
+        #[cfg(windows)]
+        let written = self.stdin.send_line(text, false);
+        written.map_err(|error| format!("Could not write to steamcmd: {error}"))
+    }
+
+    /// Like `send`, for text that must not show up in the activity log.
+    fn send_secret(&mut self, text: &str) -> Result<(), String> {
+        #[cfg(not(windows))]
+        return self.send(text);
+        #[cfg(windows)]
+        return self
+            .stdin
+            .send_line(text, true)
+            .map_err(|error| format!("Could not write to steamcmd: {error}"));
+    }
+
+    #[cfg(windows)]
+    fn type_password(&mut self) -> Result<bool, String> {
+        match self.password.take() {
+            Some(password) => self.send_secret(&password).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn type_password(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Start again when SteamCMD only ended because it had updated itself.
+    #[cfg(windows)]
+    fn restart_after_update(&mut self, manager: &SteamCmdManager) -> Result<bool, String> {
+        if self.restarts >= 2 || !matches!(self.child.wait(), Ok(EXIT_UPDATED)) {
+            return Ok(false);
+        }
+        manager
+            .events
+            .log("[session] SteamCMD updated itself, starting it again".to_string());
+        let mut next = manager.spawn(&self.args)?;
+        next.password = self.password.take();
+        next.restarts = self.restarts + 1;
+        *self = next;
+        Ok(true)
     }
 
     fn wait_for_prompt(
@@ -1076,10 +1266,12 @@ impl Session {
                             self.hard_stop();
                             return Err("Steam Guard entry dismissed".to_string());
                         };
-                        self.send(&code)?;
+                        self.send_secret(&code)?;
                     } else if password_re().is_match(&line) {
-                        self.hard_stop();
-                        return Err("SteamCMD asked for a password".to_string());
+                        if !self.type_password()? {
+                            self.hard_stop();
+                            return Err("SteamCMD asked for a password".to_string());
+                        }
                     } else if auth_fail_re().is_match(&line) {
                         last_error = Some(line.clone());
                     }
@@ -1102,10 +1294,12 @@ impl Session {
                             self.hard_stop();
                             return Err("Steam Guard entry dismissed".to_string());
                         };
-                        self.send(&code)?;
+                        self.send_secret(&code)?;
                     } else if password_re().is_match(&text) {
-                        self.hard_stop();
-                        return Err("SteamCMD asked for a password".to_string());
+                        if !self.type_password()? {
+                            self.hard_stop();
+                            return Err("SteamCMD asked for a password".to_string());
+                        }
                     } else if login_progress_re().is_match(&text) {
                         login_started = true;
                     }
@@ -1123,6 +1317,10 @@ impl Session {
                 }
                 SessionEvent::Eof => {
                     self.alive = false;
+                    #[cfg(windows)]
+                    if self.restart_after_update(manager)? {
+                        continue;
+                    }
                     return Err(last_error
                         .unwrap_or_else(|| "SteamCMD process exited unexpectedly".to_string()));
                 }
@@ -1168,6 +1366,7 @@ impl Session {
         if let Some(reader) = self.reader.take() {
             join_with_timeout(reader, Duration::from_secs(2));
         }
+        #[cfg(not(windows))]
         if let Some(stderr_reader) = self.stderr_reader.take() {
             join_with_timeout(stderr_reader, Duration::from_secs(1));
         }
@@ -1180,6 +1379,7 @@ impl Drop for Session {
     }
 }
 
+#[cfg(not(windows))]
 fn stderr_loop(stderr: std::process::ChildStderr, events: Arc<dyn Events>) {
     use std::io::{BufRead, BufReader};
     let reader = BufReader::new(stderr);
@@ -1192,6 +1392,21 @@ fn stderr_loop(stderr: std::process::ChildStderr, events: Arc<dyn Events>) {
     }
 }
 
+#[cfg(windows)]
+fn console_loop(output: ConsoleOutput, tx: Sender<SessionEvent>) {
+    use crate::console_screen::ScreenEvent;
+    output.read_events(|event| {
+        let _ = match event {
+            ScreenEvent::Line(line) => tx.send(SessionEvent::Line(line)),
+            ScreenEvent::Tail(tail) => tx.send(SessionEvent::Tail(tail)),
+            ScreenEvent::Prompt => tx.send(SessionEvent::Prompt),
+            ScreenEvent::Reply(_) => return,
+        };
+    });
+    let _ = tx.send(SessionEvent::Eof);
+}
+
+#[cfg(not(windows))]
 fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) {
     let mut raw_pending: Vec<u8> = Vec::new();
     let mut buffer = String::new();
@@ -1260,31 +1475,6 @@ fn reader_loop(mut stdout: std::process::ChildStdout, tx: Sender<SessionEvent>) 
     let _ = tx.send(SessionEvent::Eof);
 }
 
-fn decode_utf8_prefix(raw: &mut Vec<u8>, out: &mut String) {
-    loop {
-        match std::str::from_utf8(raw) {
-            Ok(valid) => {
-                out.push_str(valid);
-                raw.clear();
-                break;
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                if valid_up_to > 0 {
-                    out.push_str(std::str::from_utf8(&raw[..valid_up_to]).unwrap_or_default());
-                }
-                if let Some(invalid_len) = error.error_len() {
-                    out.push('\u{fffd}');
-                    raw.drain(..valid_up_to + invalid_len);
-                } else {
-                    raw.drain(..valid_up_to);
-                    break;
-                }
-            }
-        }
-    }
-}
-
 fn kill_process_group(child: &mut Child) {
     if let Ok(None) = child.try_wait() {
         #[cfg(unix)]
@@ -1311,6 +1501,7 @@ fn join_with_timeout(handle: thread::JoinHandle<()>, timeout: Duration) {
     }
 }
 
+#[cfg(not(windows))]
 fn emit_line(line: &str, tx: &Sender<SessionEvent>) {
     let line = line.trim();
     if line.is_empty() {
@@ -1355,6 +1546,28 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn test_session() -> (Session, Sender<SessionEvent>) {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
+        let args = ["/d", "/c", "ping -n 30 127.0.0.1"].map(String::from);
+        let (child, stdin, output) =
+            spawn_console(&cmd, &args, &std::env::temp_dir()).expect("spawn cmd");
+        thread::spawn(move || output.read_events(|_| {}));
+        let (tx, rx) = mpsc::channel();
+        let session = Session {
+            child,
+            stdin,
+            rx,
+            reader: None,
+            alive: true,
+            args: Vec::new(),
+            password: None,
+            restarts: 0,
+        };
+        (session, tx)
+    }
+
+    #[cfg(not(windows))]
     fn test_session() -> (Session, Sender<SessionEvent>) {
         let mut child = Command::new("sleep")
             .arg("30")
@@ -1425,6 +1638,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn decode_utf8_prefix_handles_split_multibyte_chars() {
         let text = "下载完成 ✓";
@@ -1466,14 +1680,40 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// WORKSHOPDL_TEST_DIR names a data folder in which SteamCMD may be installed.
+    pub fn live_steamcmd_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("WORKSHOPDL_TEST_DIR") {
+            return Some(crate::util::steamcmd_dir(Path::new(&dir)));
+        }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Project/steamcmd");
+        let installed = base.join("steamcmd.sh").is_file() || base.join("steamcmd.exe").is_file();
+        if !installed {
+            eprintln!("steamcmd not installed; skipping");
+        }
+        installed.then_some(base)
+    }
+
+    #[test]
+    #[ignore = "starts SteamCMD and contacts Steam"]
+    fn live_wrong_password_is_reported() {
+        let Some(base) = live_steamcmd_dir() else {
+            return;
+        };
+        let manager = SteamCmdManager::new(base, Arc::new(TestEvents), Arc::new(TestBridge));
+        let user = format!("workshopdl_no_such_user_{}", std::process::id());
+        let started = Instant::now();
+        let result = manager.login(&user, "not-a-real-password", &AtomicBool::new(false));
+        eprintln!("login took {:?}: {result:?}", started.elapsed());
+        assert!(!result.ok, "{result:?}");
+        assert!(auth_fail_re().is_match(&result.detail), "{result:?}");
+    }
+
     #[test]
     #[ignore = "starts SteamCMD and contacts Steam"]
     fn live_login_falls_back_when_no_cached_credentials() {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Project/steamcmd");
-        if !base.join("steamcmd.sh").is_file() {
-            eprintln!("steamcmd not installed; skipping");
+        let Some(base) = live_steamcmd_dir() else {
             return;
-        }
+        };
         let manager = SteamCmdManager::new(base, Arc::new(TestEvents), Arc::new(TestBridge));
         let auth = Auth {
             anonymous: false,
@@ -1533,11 +1773,9 @@ mod live_tests {
     #[test]
     #[ignore = "downloads a public workshop item with SteamCMD"]
     fn downloads_public_item() {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Project/steamcmd");
-        if !base.join("steamcmd.sh").is_file() {
-            eprintln!("steamcmd not installed; skipping");
+        let Some(base) = super::tests::live_steamcmd_dir() else {
             return;
-        }
+        };
         let output = std::env::temp_dir().join("workshopdl-e2e-620");
         let _ = fs::remove_dir_all(&output);
         fs::create_dir_all(&output).unwrap();
